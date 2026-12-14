@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+.*-test-*/
+*.pem
+*.dpapi
+*.sqlite*
+*.log
+.env*
+artwork/*.png
+

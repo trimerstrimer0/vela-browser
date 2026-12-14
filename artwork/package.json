@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "simplex-noise": "^4.0.3"
+  }
+}

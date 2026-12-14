@@ -1,0 +1,753 @@
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type CSSProperties,
+  type DragEvent,
+  type ReactNode,
+} from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  PanelLeft,
+  ArrowLeft,
+  ArrowRight,
+  RotateCw,
+  Bookmark,
+  Star,
+  Download,
+  Menu,
+  Settings,
+  History,
+  Plus,
+  X,
+  Minus,
+  Square,
+  Copy,
+  Pin,
+  PanelLeftClose,
+  Columns2,
+  Command as CommandIcon,
+  Sparkles,
+  UserRound,
+  EyeOff,
+  LockKeyhole,
+  ShieldCheck,
+  Search,
+  TriangleAlert,
+  BookOpen,
+  NotebookPen,
+  House,
+  ChevronUp,
+  ChevronDown,
+  Volume2,
+  VolumeX,
+  LoaderCircle,
+  Globe2,
+  Maximize,
+  type LucideIcon,
+} from 'lucide-react'
+import type { State, Bookmark as Mark } from '../shared'
+import { Preferences } from './Settings'
+import { LibraryPanel } from './Library'
+import SiteIcon from './SiteIcon'
+import { Home, call, type Translate } from './Home'
+import { Editor, Palette, type Draft, type Command } from './Dialogs'
+import './app.css'
+function Button({
+  title,
+  icon: Icon,
+  active,
+  disabled,
+  click,
+  extra = '',
+  children,
+}: {
+  title: string
+  icon?: LucideIcon
+  active?: boolean
+  disabled?: boolean
+  click: () => void
+  extra?: string
+  children?: ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      className={'ib ' + extra + (active ? ' on' : '')}
+      aria-label={title}
+      title={title}
+      disabled={disabled}
+      onClick={click}
+    >
+      {Icon && <Icon />}
+      {children}
+    </button>
+  )
+}
+function Tabstrip({ s, t, reset }: { s: State; t: Translate; reset: () => void }) {
+  const ref = useRef<HTMLDivElement>(null),
+    [drop, hint] = useState(-1)
+  useEffect(() => {
+    ref.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [s.active, s.tabs.length])
+  const mime = 'application/x-vela-tab'
+  function dragIndex(e: DragEvent) {
+    const el = (e.target as HTMLElement).closest<HTMLElement>('.tab')
+    if (!el) return s.tabs.length
+    const box = el.getBoundingClientRect()
+    return Number(el.dataset.index) + (e.clientX > box.x + box.width / 2 ? 1 : 0)
+  }
+  return (
+    <header className="titlebar">
+      <div className="logo">
+        <img src="vela.svg" alt="Vela" draggable={false} />
+      </div>
+      <div
+        className="tabzone"
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes(mime)) {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'move'
+            hint(dragIndex(e))
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) hint(-1)
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          hint(-1)
+          try {
+            const { id, windowId } = JSON.parse(e.dataTransfer.getData(mime))
+            let index = dragIndex(e)
+            const old = s.tabs.findIndex((tab) => tab.id === id)
+            if (windowId === s.windowId && old >= 0 && old < index) index--
+            void call('transfer', { id, windowId, index })
+          } catch {}
+        }}
+      >
+        <div
+          className="tabstrip"
+          ref={ref}
+          onWheel={(e) => {
+            e.currentTarget.scrollLeft += e.deltaY
+          }}
+        >
+          {s.tabs.map((tab, i) => (
+            <div
+              className={
+                'tab' +
+                (s.active === tab.id ? ' active' : '') +
+                (tab.pinned ? ' pinned' : '') +
+                (s.split === tab.id ? ' partner' : '') +
+                (drop === i ? ' marker' : '') +
+                (tab.sleeping ? ' asleep' : '')
+              }
+              key={tab.id}
+              data-index={i}
+              title={tab.title + (tab.url ? '\n' + tab.url : '')}
+              role="tab"
+              aria-selected={s.active === tab.id}
+              tabIndex={0}
+              draggable
+              onDragStart={(e) => {
+                e.dataTransfer.setData(mime, JSON.stringify({ id: tab.id, windowId: s.windowId }))
+                e.dataTransfer.effectAllowed = 'move'
+              }}
+              onDragEnd={() => hint(-1)}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                call('tabMenu', tab.id)
+              }}
+              onAuxClick={(e) => {
+                if (e.button === 1) call('close', tab.id)
+              }}
+              onClick={() => {
+                reset()
+                call('select', tab.id)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') call('select', tab.id)
+              }}
+            >
+              {tab.loading ? (
+                <LoaderCircle size={15} className="spin" />
+              ) : tab.icon ? (
+                <img draggable={false} alt="" src={tab.icon} />
+              ) : tab.url ? (
+                <SiteIcon url={tab.url} size={15} />
+              ) : (
+                <Globe2 size={15} />
+              )}
+              {tab.pinned ? (
+                <Pin size={11} />
+              ) : (
+                <>
+                  <span>{tab.title}</span>
+                  {tab.muted ? <VolumeX size={13} /> : tab.audible ? <Volume2 size={13} /> : null}
+                  <button
+                    type="button"
+                    aria-label={t('Закрыть вкладку', 'Close tab')}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      call('close', tab.id)
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+        <Button
+          title={t('Новая вкладка', 'New tab') + ' · Ctrl+T'}
+          icon={Plus}
+          extra={'new-tab' + (drop === s.tabs.length ? ' marker' : '')}
+          click={() => call('new')}
+        />
+      </div>
+      <div className="handle" />
+      {s.privateMode && (
+        <div className="private-badge">
+          <EyeOff size={15} />
+          {t('Инкогнито', 'Private')}
+        </div>
+      )}
+      <div className="win-buttons">
+        <Button title={t('Свернуть', 'Minimize')} icon={Minus} click={() => call('minimize')} />
+        <Button
+          title={t('Размер окна', 'Window size')}
+          icon={s.fullscreen ? Maximize : s.maximized ? Copy : Square}
+          click={() => call(s.fullscreen ? 'fullscreen' : 'maximize')}
+        />
+        <Button title={t('Закрыть окно', 'Close window')} icon={X} click={() => call('closeWindow')} />
+      </div>
+    </header>
+  )
+}
+function Browser({ init }: { init: State }) {
+  const [raw, update] = useState(init),
+    [wallpaper, wall] = useState<string>(),
+    [page, go] = useState(''),
+    [draft, editDraft] = useState<Draft>(),
+    [palette, showPalette] = useState(false),
+    [info, notify] = useState(''),
+    [article, read] = useState<{ text: string; title: string; byline: string }>(),
+    [addr, setAddr] = useState(''),
+    [find, showFind] = useState(false),
+    [term, setTerm] = useState('')
+  const s = { ...raw, wallpaper },
+    p = s.settings,
+    l = s.library,
+    tab = s.tabs.find((tab) => tab.id === s.active)!,
+    web = !!tab.url && !tab.error,
+    secure = web && tab.url.startsWith('https:') && !tab.loading
+  const t: Translate = (ru, en) => (p.language === 'en' ? en : ru)
+  const prefs = page.startsWith('settings/'),
+    library = !!page && !prefs
+  const frame = useRef<HTMLDivElement>(null),
+    input = useRef<HTMLInputElement>(null),
+    finder = useRef<HTMLInputElement>(null)
+  const fullPage = prefs || !!article,
+    modal = !!draft || palette
+  const existing = l.bookmarks.find((b) => b.url === tab.url)
+  function edit(b?: Mark, where?: string) {
+    notify('')
+    const blank = where === 'favorite'
+    const m = b || (!blank && existing)
+    editDraft(
+      m
+        ? { ...m, sidebar: m.sidebar || where === 'sidebar' }
+        : {
+            title: blank || !tab.url ? '' : tab.title,
+            url: blank ? '' : tab.url,
+            folder: '',
+            favorite: blank,
+            sidebar: where === 'sidebar',
+          },
+    )
+  }
+  function reset() {
+    read(undefined)
+    if (prefs) go('')
+    if (find) {
+      showFind(false)
+      call('stopFind')
+    }
+  }
+  function navigate(url: string) {
+    if (!url.trim()) return
+    reset()
+    input.current?.blur()
+    void call('navigate', url)
+  }
+  function toggle(name: string) {
+    read(undefined)
+    go(page === name ? '' : name)
+  }
+  function act(name: string) {
+    if (name === 'escape') {
+      if (modal) {
+        showPalette(false)
+        editDraft(undefined)
+      } else if (find) {
+        showFind(false)
+        call('stopFind')
+      } else if (article) read(undefined)
+      else if (document.activeElement === input.current) {
+        setAddr(tab.url)
+        input.current?.blur()
+      } else go('')
+      return
+    }
+    if (name === 'focusAddress') {
+      showPalette(false)
+      editDraft(undefined)
+      reset()
+      requestAnimationFrame(() => {
+        input.current?.focus()
+        input.current?.select()
+      })
+      return
+    }
+    if (modal) return
+    if (name === 'palette') showPalette(true)
+    else if (name === 'bookmark') edit()
+    else if (name === 'findBar') {
+      if (web) {
+        reset()
+        showFind(true)
+        requestAnimationFrame(() => {
+          finder.current?.focus()
+          finder.current?.select()
+        })
+      } else input.current?.focus()
+    } else if (name === 'reader') {
+      if (article) {
+        read(undefined)
+        return
+      }
+      reset()
+      call('reader').then((a) => {
+        if (a) read(a)
+      })
+    } else if (name === 'capture')
+      call('capture').then((ok) => {
+        if (ok) notify(t('Снимок сохранён', 'Screenshot saved'))
+      })
+    else if (
+      name.startsWith('settings/') ||
+      ['history', 'downloads', 'notes', 'assistant', 'bookmarks'].includes(name)
+    ) {
+      if (find) {
+        showFind(false)
+        call('stopFind')
+      }
+      toggle(name)
+    } else if (name.startsWith('tab/')) {
+      reset()
+      call('select', name.slice(4))
+    } else {
+      reset()
+      call(name)
+    }
+  }
+  const handler = useRef(act)
+  handler.current = act
+  useEffect(() => {
+    void call('wallpaper').then(wall)
+    const off = window.vela.listen((key, v) => {
+      if (key === 'state') update((previous) => ({ ...previous, ...v }))
+      else if (key === 'action') handler.current(v)
+      else if (key === 'wallpaper') wall(v)
+      else if (key === 'error') notify(v)
+    })
+    void call('init').then(update)
+    return off
+  }, [])
+  useEffect(() => {
+    if (!info) return
+    const timer = setTimeout(() => notify(''), 4400)
+    return () => clearTimeout(timer)
+  }, [info])
+  useLayoutEffect(() => {
+    setAddr(tab.url)
+    read(undefined)
+    if (prefs) go('')
+    showPalette(false)
+    editDraft(undefined)
+    showFind(false)
+    setTerm('')
+    if (input.current === document.activeElement) input.current?.select()
+  }, [s.active])
+  useEffect(() => {
+    if (document.activeElement !== input.current) setAddr(tab.url)
+    read(undefined)
+  }, [tab.url])
+  useEffect(() => {
+    document.documentElement.lang = p.language
+    document.title =
+      (tab.url ? tab.title + ' — ' : '') + 'Vela' + (s.privateMode ? ' · ' + t('Инкогнито', 'Private') : '')
+  }, [tab.title, tab.url, s.privateMode, p.language])
+  useLayoutEffect(() => {
+    const el = frame.current
+    if (!el || modal || fullPage || !web) {
+      void call('layout', null)
+      return
+    }
+    const measure = () => {
+      const b = el.getBoundingClientRect()
+      void call('layout', {
+        x: Math.round(b.x),
+        y: Math.round(b.y),
+        width: Math.round(b.width),
+        height: Math.round(b.height),
+      })
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    window.addEventListener('resize', measure)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [web, modal, fullPage, s.active, find, page, info, p.sidebar])
+  const commands: Command[] = [
+    ['new', t('Новая вкладка', 'New tab'), 'Ctrl T'],
+    ['newWindow', t('Новое окно', 'New window'), 'Ctrl N'],
+    ['private', t('Окно инкогнито', 'Private window'), 'Ctrl Shift P'],
+    ['bookmarks', t('Закладки', 'Bookmarks'), 'Ctrl Shift B'],
+    ['history', t('История', 'History'), 'Ctrl H'],
+    ['downloads', t('Загрузки', 'Downloads'), 'Ctrl J'],
+    ['notes', t('Заметки', 'Notes')],
+    ['pin', tab.pinned ? t('Открепить вкладку', 'Unpin tab') : t('Закрепить вкладку', 'Pin tab')],
+    ['settings/appearance', t('Настройки', 'Settings'), 'Ctrl ,'],
+    ['settings/extra', t('Расширения и AI', 'Extensions and AI')],
+    ['fullscreen', t('Полный экран', 'Full screen'), 'F11'],
+  ]
+  if (web)
+    commands.unshift(
+      ['bookmark', t('Сохранить закладку', 'Bookmark page'), 'Ctrl D'],
+      ['reader', t('Режим чтения', 'Reader mode'), 'Ctrl Shift R'],
+      ['translate', t('Перевести страницу', 'Translate page')],
+      ['capture', t('Снимок страницы', 'Screenshot'), 'Ctrl Shift S'],
+      ['split', t('Разделение экрана', 'Split view'), 'Ctrl Shift L'],
+      ['findBar', t('Найти на странице', 'Find in page'), 'Ctrl F'],
+    )
+  if (l.closed.length) commands.push(['reopen', t('Восстановить вкладку', 'Reopen tab'), 'Ctrl Shift T'])
+  if (p.aiEnabled) commands.push(['assistant', t('AI-помощник', 'AI assistant')])
+  s.tabs.forEach((b) => commands.push(['tab/' + b.id, b.title, t('Вкладка', 'Tab')]))
+  const railItem = (name: string, icon: LucideIcon, tip: string) => (
+    <Button title={tip} icon={icon} active={name === page} click={() => act(name)} />
+  )
+  const home = () => {
+    reset()
+    go('')
+    if (tab.url) call('home')
+    else document.querySelector<HTMLInputElement>('.start-search input')?.focus()
+  }
+  const connection = secure
+    ? t('Соединение HTTPS', 'HTTPS connection')
+    : web && !tab.loading
+      ? t('Соединение без HTTPS', 'No HTTPS')
+      : t('Приватность и защита', 'Privacy and protection')
+  return (
+    <div
+      className={'shell ' + p.theme + (s.privateMode ? ' private' : '')}
+      style={{ '--accent': s.privateMode ? '#aa86ff' : p.accent } as CSSProperties}
+    >
+      <Tabstrip s={s} t={t} reset={reset} />
+      <div className="toolbar">
+        <div className="side-button">
+          <Button
+            icon={PanelLeft}
+            title={p.sidebar ? t('Скрыть панель', 'Hide sidebar') : t('Показать панель', 'Show sidebar')}
+            click={() => call('set', { sidebar: !p.sidebar })}
+          />
+        </div>
+        <Button
+          icon={ArrowLeft}
+          title={t('Назад', 'Back')}
+          disabled={!tab.back && !fullPage}
+          click={() => (fullPage ? reset() : call('back'))}
+        />
+        <Button
+          icon={ArrowRight}
+          title={t('Вперёд', 'Forward')}
+          disabled={!tab.forward || fullPage}
+          click={() => call('forward')}
+        />
+        <Button
+          icon={tab.loading ? X : RotateCw}
+          title={tab.loading ? t('Остановить', 'Stop') : t('Обновить', 'Reload')}
+          disabled={!tab.url}
+          click={() => {
+            reset()
+            call(tab.loading ? 'stop' : 'reload')
+          }}
+        />
+        <form
+          className="omnibox"
+          onSubmit={(e) => {
+            e.preventDefault()
+            navigate(addr)
+          }}
+        >
+          <Button
+            icon={secure ? LockKeyhole : web && !tab.loading ? TriangleAlert : tab.url ? ShieldCheck : Search}
+            extra={secure ? 'secure' : web && !tab.loading ? 'unsafe' : ''}
+            title={connection}
+            click={() => call('menu', 'security')}
+          />
+          <input
+            dir="ltr"
+            ref={input}
+            value={addr}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={t('Поиск или адрес сайта', 'Search or enter address')}
+            aria-label={t('Адресная строка', 'Address bar')}
+            onFocus={(e) => e.target.select()}
+            onChange={(e) => setAddr(e.target.value)}
+            onBlur={() => setAddr(tab.url)}
+          />
+          {web && tab.zoom !== 100 && (
+            <button
+              type="button"
+              title={t('Сбросить масштаб', 'Reset zoom')}
+              className="zoom"
+              onClick={() => call('zoom', 0)}
+            >
+              {tab.zoom}%
+            </button>
+          )}
+          {web && (
+            <Button
+              title={t('Режим чтения', 'Reader mode')}
+              icon={BookOpen}
+              active={!!article}
+              click={() => act('reader')}
+            />
+          )}
+          <Button
+            title={
+              existing ? t('Изменить закладку', 'Edit bookmark') : t('Добавить закладку', 'Add bookmark')
+            }
+            extra={existing ? 'saved' : ''}
+            icon={Star}
+            click={() => edit()}
+          />
+        </form>
+        <Button
+          title={t('Защита и разрешения', 'Privacy and permissions')}
+          extra="protect"
+          icon={ShieldCheck}
+          click={() => call('menu', 'security')}
+        />
+        {web && (
+          <Button
+            icon={Columns2}
+            active={!!s.split}
+            title={t('Разделить экран', 'Split view')}
+            click={() => act('split')}
+          />
+        )}
+        <Button
+          title={t('Загрузки', 'Downloads') + ' · Ctrl+J'}
+          active={page === 'downloads'}
+          icon={Download}
+          extra={l.downloads.some((d) => d.state === 'progressing') ? 'progress' : ''}
+          click={() => act('downloads')}
+        />
+        <i />
+        <Button
+          title={s.privateMode ? t('Параметры приватности', 'Privacy settings') : s.profile.name}
+          icon={s.privateMode ? EyeOff : UserRound}
+          extra="avatar"
+          click={() => act(s.privateMode ? 'settings/privacy' : 'settings/profiles')}
+        />
+        <Button title={t('Меню Vela', 'Vela menu')} icon={Menu} click={() => call('menu')} />
+      </div>
+      {info && !draft && (
+        <div className="feedback" role="status">
+          <span>{info}</span>
+          <Button title={t('Закрыть', 'Close')} icon={X} click={() => notify('')} />
+        </div>
+      )}
+      <div className="workspace">
+        {p.sidebar && (
+          <nav className="rail">
+            <div className="rail-scroll">
+              <Button
+                title={t('Стартовая страница', 'Start page')}
+                icon={House}
+                active={!tab.url && !page}
+                click={home}
+              />
+              {railItem('bookmarks', Bookmark, t('Закладки', 'Bookmarks'))}
+              {railItem('history', History, t('История', 'History'))}
+              {railItem('downloads', Download, t('Загрузки', 'Downloads'))}
+              {p.railPins && (
+                <>
+                  <hr />
+                  {l.bookmarks
+                    .filter((b) => b.sidebar)
+                    .map((b) => (
+                      <button
+                        key={b.id}
+                        className="ib pin-link"
+                        title={b.title}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          edit(b)
+                        }}
+                        onClick={() => {
+                          reset()
+                          call('open', b.url)
+                        }}
+                      >
+                        <SiteIcon url={b.url} size={20} />
+                      </button>
+                    ))}
+                  <Button
+                    title={t('Закрепить сайт', 'Pin a site')}
+                    icon={Plus}
+                    click={() => edit(undefined, 'sidebar')}
+                  />
+                </>
+              )}
+              {p.railTools && (
+                <>
+                  <hr />
+                  {railItem('notes', NotebookPen, t('Заметки', 'Notes'))}
+                  {!s.privateMode && railItem('assistant', Sparkles, t('AI-помощник', 'AI assistant'))}
+                </>
+              )}
+            </div>
+            <div className="rail-bottom">
+              <Button
+                title={t('Быстрые команды', 'Commands') + ' · Ctrl+' + p.commandKey}
+                icon={CommandIcon}
+                click={() => act('palette')}
+              />
+              <Button
+                title={t('Настройки', 'Settings')}
+                icon={Settings}
+                active={prefs}
+                click={() => go(prefs ? '' : 'settings/appearance')}
+              />
+            </div>
+          </nav>
+        )}
+        {prefs ? (
+          <div className="settings-slot">
+            <Preferences state={s} section={page.split('/')[1]} t={t} go={go} call={call} />
+          </div>
+        ) : (
+          <>
+            <main className="content">
+              {find && web && (
+                <form
+                  className="find"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    call('find', { text: term, forward: true, next: true })
+                  }}
+                >
+                  <Search size={15} />
+                  <input
+                    ref={finder}
+                    value={term}
+                    placeholder={t('Найти на странице', 'Find in page')}
+                    onChange={(e) => {
+                      setTerm(e.target.value)
+                      call('find', { text: e.target.value, forward: true, next: false })
+                    }}
+                  />
+                  <Button
+                    icon={ChevronUp}
+                    title={t('Предыдущее', 'Previous')}
+                    click={() => call('find', { text: term, forward: false, next: true })}
+                  />
+                  <Button
+                    icon={ChevronDown}
+                    title={t('Следующее', 'Next')}
+                    click={() => call('find', { text: term, forward: true, next: true })}
+                  />
+                  <Button icon={X} title={t('Закрыть', 'Close')} click={() => act('escape')} />
+                </form>
+              )}
+              {article ? (
+                <div className="reader">
+                  <article>
+                    <button className="neutral" onClick={() => read(undefined)}>
+                      <ArrowLeft size={16} />
+                      {t('К странице', 'Back to page')}
+                    </button>
+                    <h1>{article.title}</h1>
+                    <aside>{article.byline}</aside>
+                    <p>{article.text}</p>
+                  </article>
+                </div>
+              ) : !tab.url ? (
+                <Home key={tab.id} state={s} t={t} edit={edit} go={go} navigate={navigate} />
+              ) : tab.error ? (
+                <div className="page-error">
+                  <TriangleAlert size={32} />
+                  <h2>{t('Не удалось открыть сайт', 'Unable to open site')}</h2>
+                  <p>{tab.url}</p>
+                  <code>{tab.error}</code>
+                  <div>
+                    <button className="primary" onClick={() => call('reload')}>
+                      {t('Повторить', 'Try again')}
+                    </button>
+                    <button className="neutral" onClick={home}>
+                      {t('На стартовую', 'Start page')}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div ref={frame} className="site-frame" />
+              )}
+            </main>
+            {library && (
+              <aside className="library-slot">
+                <LibraryPanel state={s} page={page} go={go} call={call} t={t} edit={edit} />
+              </aside>
+            )}
+          </>
+        )}
+      </div>
+      {draft && (
+        <Editor
+          draft={draft}
+          state={s}
+          t={t}
+          error={info}
+          close={() => {
+            notify('')
+            editDraft(undefined)
+          }}
+        />
+      )}
+      {palette && (
+        <Palette
+          t={t}
+          commands={commands}
+          close={() => showPalette(false)}
+          run={(name) => {
+            showPalette(false)
+            requestAnimationFrame(() => handler.current(name))
+          }}
+        />
+      )}
+    </div>
+  )
+}
+const root = createRoot(document.getElementById('root')!)
+call('init')
+  .then((state) => root.render(<Browser init={state} />))
+  .catch(() => root.render(<p>Не удалось загрузить профиль. Перезапустите Vela.</p>))

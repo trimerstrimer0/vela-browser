@@ -1,0 +1,870 @@
+import { BrowserWindow, Menu, WebContentsView, clipboard, dialog } from 'electron'
+import type {
+  ContextMenuParams,
+  Input,
+  MenuItemConstructorOptions,
+  NavigationEntry,
+  Rectangle,
+  Session,
+  WebContents,
+} from 'electron'
+import { randomUUID } from 'node:crypto'
+import type { Tab, Settings, SavedWindow } from '../shared'
+
+type Hooks = {
+  changed: () => void
+  visit: (url: string, title: string) => void
+  closed: (tab: Tab) => void
+  key: (input: Input) => boolean
+  settings: () => Settings
+  command: (name: string, arg?: any) => void
+}
+
+function allowed(value: string): boolean {
+  if (typeof value !== 'string' || value.length > 65536) return false
+  try {
+    const u = new URL(value)
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password
+  } catch {
+    return false
+  }
+}
+
+const clean = (value: string) =>
+  value
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim()
+    .slice(0, 256)
+const clampZoom = (percent: number) => Math.max(25, Math.min(500, Math.round(percent) || 100))
+const separator: MenuItemConstructorOptions = { type: 'separator' }
+
+// A tab can change owners without replacing its live WebContents. Event handlers
+// read the current owner at dispatch time, including pending download and popup actions.
+class Page {
+  readonly data: Tab
+  view?: WebContentsView
+  lastActive = Date.now()
+  edited = false
+  playing = false
+  private history?: { entries: NavigationEntry[]; index: number }
+  private pendingVisit?: string
+  private iconRequest?: AbortController
+  private lastIcon = ''
+  private request = 0
+  private committed = false
+  private fromHome = false
+  private trail?: { url: string; title: string }
+
+  constructor(
+    public owner: Tabs,
+    url: string,
+    saved?: Tab,
+  ) {
+    this.data = {
+      id: saved?.id || randomUUID(),
+      url,
+      pinned: !!saved?.pinned,
+      muted: !!saved?.muted,
+      title: url ? clean(saved?.title || '') || new URL(url).hostname : owner.homeTitle(),
+      zoom: clampZoom(saved?.zoom || owner.hooks.settings().defaultZoom),
+      sleeping: !!url && !!saved,
+    }
+  }
+
+  get wc() {
+    const c = this.view?.webContents
+    return c && !c.isDestroyed() ? c : undefined
+  }
+
+  private updateNavigation() {
+    const h = this.wc?.navigationHistory
+    this.data.back = !!this.data.url && (!!h?.canGoBack() || this.fromHome)
+    this.data.forward = !!this.trail || !!h?.canGoForward()
+  }
+
+  goHome() {
+    if (!this.data.url) return
+    this.trail = { url: this.data.url, title: this.data.title }
+    this.release()
+    Object.assign(this.data, {
+      title: this.owner.homeTitle(),
+      url: '',
+      icon: undefined,
+      error: undefined,
+      loading: false,
+      sleeping: false,
+    })
+    this.updateNavigation()
+    this.owner.pageChanged(this)
+  }
+
+  back() {
+    const history = this.wc?.navigationHistory
+    if (history?.canGoBack()) history.goBack()
+    else if (this.fromHome) this.goHome()
+  }
+
+  forward() {
+    if (this.trail) this.load(this.trail.url)
+    else if (this.wc?.navigationHistory.canGoForward()) this.wc.navigationHistory.goForward()
+  }
+
+  load(url: string, resume = false) {
+    if (!allowed(url)) return
+    if (!this.data.url) this.fromHome = true
+    this.trail = undefined
+    const previous = this.history
+    this.history = undefined
+    if (this.wc?.isCrashed()) this.release()
+    if (!this.wc) this.create()
+    const wc = this.wc!
+    const seq = ++this.request
+    if (!this.committed || this.data.error) {
+      this.data.url = url
+      if (!resume) this.data.title = new URL(url).hostname
+    }
+    Object.assign(this.data, { loading: true, sleeping: false, error: undefined })
+    this.updateNavigation()
+    const task = resume && previous ? wc.navigationHistory.restore(previous) : wc.loadURL(url)
+    void task.catch((e: { errno?: number; code?: string }) => {
+      if (
+        this.wc !== wc ||
+        seq !== this.request ||
+        e.errno === -3 ||
+        e.code === 'ERR_ABORTED' ||
+        this.data.error
+      )
+        return
+      this.fail(url, e.code || 'ERR_FAILED')
+    })
+  }
+
+  wake() {
+    if (this.data.url && !this.wc && !this.data.error) this.load(this.data.url, true)
+  }
+
+  sleep() {
+    const wc = this.wc
+    if (
+      !wc ||
+      this.data.loading ||
+      this.data.error ||
+      this.edited ||
+      this.playing ||
+      wc.isCurrentlyAudible() ||
+      wc.isBeingCaptured() ||
+      wc.isDevToolsOpened()
+    )
+      return
+    const entries = wc.navigationHistory.getAllEntries()
+    const index = wc.navigationHistory.getActiveIndex()
+    // Keep Chromium navigation state (which may contain form values) only in memory.
+    if (index >= 0 && entries[index] && entries.every((e) => allowed(e.url)))
+      this.history = { entries, index }
+    this.data.sleeping = true
+    this.release()
+    this.owner.pageChanged(this)
+  }
+
+  private flushVisit() {
+    const url = this.pendingVisit
+    this.pendingVisit = undefined
+    if (url) this.owner.hooks.visit(url, this.data.title)
+  }
+
+  release() {
+    const v = this.view
+    if (!v) return
+    this.flushVisit()
+    this.iconRequest?.abort()
+    this.lastIcon = ''
+    this.committed = this.playing = this.edited = false
+    this.data.audible = false
+    this.view = undefined
+    if (!this.owner.win.isDestroyed()) this.owner.win.contentView.removeChildView(v)
+    if (!v.webContents.isDestroyed()) v.webContents.close()
+  }
+
+  private fail(url: string, message: string) {
+    this.pendingVisit = undefined
+    if (allowed(url)) this.data.url = url
+    this.data.loading = false
+    this.data.error = clean(message)
+    this.data.title = new URL(this.data.url).hostname
+    this.data.icon = undefined
+    this.updateNavigation()
+    this.owner.pageChanged(this)
+  }
+
+  private async favicon(url: string) {
+    if (
+      !allowed(url) ||
+      !this.data.url ||
+      this.lastIcon === url ||
+      new URL(url).origin !== new URL(this.data.url).origin
+    )
+      return
+    this.lastIcon = url
+    this.iconRequest?.abort()
+    const controller = (this.iconRequest = new AbortController())
+    const deadline = setTimeout(() => controller.abort(), 5000)
+    try {
+      // The trusted shell never loads a site-controlled resource over the network.
+      const result = await this.owner.ses.fetch(url, {
+        signal: controller.signal,
+        credentials: 'omit',
+        redirect: 'error',
+      })
+      const mime = result.headers.get('content-type')?.split(';')[0].trim().toLowerCase() || ''
+      if (
+        !result.ok ||
+        !result.body ||
+        !/^image\/(?:png|x-icon|vnd\.microsoft\.icon|jpeg|webp|gif)$/.test(mime)
+      )
+        return
+      const reader = result.body.getReader()
+      const chunks: Uint8Array[] = []
+      let size = 0
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        size += value.length
+        if (size > 32768) return
+        chunks.push(value)
+      }
+      if (size && !controller.signal.aborted && this.wc && this.lastIcon === url) {
+        this.data.icon = 'data:' + mime + ';base64,' + Buffer.concat(chunks).toString('base64')
+        this.owner.hooks.changed()
+      }
+    } catch {
+      /* Missing icons leave the local globe in place. */
+    } finally {
+      clearTimeout(deadline)
+      controller.abort()
+    }
+  }
+
+  private create() {
+    const view = (this.view = new WebContentsView({
+      webPreferences: {
+        session: this.owner.ses,
+        nodeIntegration: false,
+        nodeIntegrationInWorker: false,
+        nodeIntegrationInSubFrames: false,
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        webviewTag: false,
+        navigateOnDragDrop: false,
+        backgroundThrottling: true,
+        plugins: true,
+        safeDialogs: true,
+        spellcheck: true,
+        zoomFactor: (this.data.zoom || 100) / 100,
+      },
+    }))
+    view.setVisible(false)
+    this.owner.win.contentView.addChildView(view)
+    const wc = view.webContents
+    const tab = this.data
+    wc.setAudioMuted(!!tab.muted)
+    const current = () => this.view === view && !wc.isDestroyed()
+    wc.on('will-attach-webview', (e) => e.preventDefault())
+    wc.on('content-bounds-updated', (e) => e.preventDefault())
+    wc.on('will-navigate', (e) => {
+      if (!allowed(e.url)) e.preventDefault()
+    })
+    wc.on('will-frame-navigate', (e) => {
+      if (allowed(e.url)) return
+      if (!e.isMainFrame && /^(about:(blank|srcdoc)|blob:|data:|chrome-extension:)/i.test(e.url)) return
+      e.preventDefault()
+    })
+    wc.on('will-redirect', (e) => {
+      if (!allowed(e.url)) e.preventDefault()
+    })
+    wc.setWindowOpenHandler(({ url, disposition }) => {
+      if (current() && allowed(url)) {
+        if (disposition === 'new-window') this.owner.hooks.command('newWindow', url)
+        else this.owner.open(url, disposition !== 'background-tab')
+      }
+      return { action: 'deny' }
+    })
+    wc.on('will-prevent-unload', (e) => {
+      if (!current()) return
+      const en = this.owner.english()
+      const leave = dialog.showMessageBoxSync(this.owner.win, {
+        type: 'question',
+        title: 'Vela',
+        message: en ? 'Leave this page?' : 'Покинуть страницу?',
+        detail: en ? 'Unsaved changes may be lost.' : 'Несохранённые изменения могут быть потеряны.',
+        buttons: en ? ['Stay', 'Leave'] : ['Остаться', 'Выйти'],
+        defaultId: 0,
+        cancelId: 0,
+      })
+      if (leave === 1) e.preventDefault()
+    })
+    wc.on('did-start-navigation', (e) => {
+      if (!current() || !e.isMainFrame || e.isSameDocument) return
+      this.flushVisit()
+      tab.loading = true
+      tab.error = undefined
+      this.owner.pageChanged(this)
+    })
+    wc.on('did-navigate', (_e, url) => {
+      if (!current() || !allowed(url)) return
+      this.committed = true
+      this.edited = this.playing = false
+      this.iconRequest?.abort()
+      this.lastIcon = ''
+      tab.icon = undefined
+      tab.error = undefined
+      tab.url = url
+      tab.title = new URL(url).hostname
+      this.pendingVisit = url
+      this.updateNavigation()
+      this.owner.pageChanged(this)
+    })
+    wc.on('did-navigate-in-page', (_e, url, main) => {
+      if (!current() || !main || !allowed(url) || tab.error) return
+      const samePath = url.split('#')[0] === tab.url.split('#')[0]
+      tab.url = url
+      this.updateNavigation()
+      if (!samePath) {
+        this.pendingVisit = url
+        if (!wc.isLoadingMainFrame()) this.flushVisit()
+      }
+      this.owner.hooks.changed()
+    })
+    wc.on('did-fail-load', (_e, code, description, url, main) => {
+      if (current() && main && code !== -3) this.fail(url, description || 'ERR_' + code)
+    })
+    wc.on('did-stop-loading', () => {
+      if (!current()) return
+      tab.loading = false
+      if (!tab.error && this.committed) {
+        tab.title = clean(wc.getTitle()) || tab.title
+        this.flushVisit()
+      } else if (!this.committed && !tab.error && !wc.getURL()) {
+        // A direct download or cancelled first request leaves an empty renderer.
+        this.goHome()
+        return
+      }
+      this.updateNavigation()
+      this.owner.pageChanged(this)
+    })
+    wc.on('page-title-updated', (_e, title) => {
+      if (current() && !tab.error && this.committed && clean(title)) {
+        tab.title = clean(title)
+        this.owner.hooks.changed()
+      }
+    })
+    wc.on('page-favicon-updated', (_e, icons) => {
+      if (current() && icons[0] && !tab.error) void this.favicon(icons[0])
+    })
+    wc.on('audio-state-changed', (e) => {
+      if (current()) {
+        tab.audible = e.audible
+        this.owner.hooks.changed()
+      }
+    })
+    wc.on('media-started-playing', () => {
+      this.playing = true
+    })
+    wc.on('media-paused', () => {
+      this.playing = false
+    })
+    wc.on('render-process-gone', (_e, details) => {
+      if (current()) this.fail(tab.url, 'ERR_RENDERER_' + details.reason.toUpperCase())
+    })
+    wc.on('destroyed', () => {
+      if (this.view === view) {
+        this.view = undefined
+        this.owner.close(tab.id)
+      }
+    })
+    wc.on('focus', () => {
+      if (current()) this.owner.focused(this)
+    })
+    wc.on('before-input-event', (event, input) => {
+      if (!current()) return
+      if (input.type === 'keyDown' && input.key === 'Escape' && this.owner.exitPageFullscreen()) {
+        event.preventDefault()
+      } else if (this.owner.hooks.key(input)) event.preventDefault()
+      else if (input.type === 'keyDown' && (!input.control || input.key.toLowerCase() === 'v'))
+        this.edited = true
+    })
+    wc.on('zoom-changed', (_e, direction) => {
+      if (current()) this.owner.zoom(direction === 'in' ? 10 : -10)
+    })
+    wc.on('enter-html-full-screen', () => {
+      if (current()) this.owner.pageFullscreen(this)
+    })
+    wc.on('leave-html-full-screen', () => {
+      if (current()) this.owner.exitPageFullscreen(false)
+    })
+    wc.on('context-menu', (_e, params) => {
+      if (current()) this.owner.context(this, params)
+    })
+  }
+}
+
+export class Tabs {
+  private pages: Page[] = []
+  private selected?: Page
+  private companion?: Page
+  private activeRight = false
+  private bounds: Rectangle | null = null
+  private full?: Page
+  private pageFullscreenWindow = false
+  private gone = false
+  private readonly sleeper: NodeJS.Timeout
+  private readonly resize = () => this.paint()
+
+  constructor(
+    readonly win: BrowserWindow,
+    readonly ses: Session,
+    readonly hooks: Hooks,
+  ) {
+    win.on('resize', this.resize)
+    this.sleeper = setInterval(() => {
+      const minutes = hooks.settings().sleepMinutes
+      if (!minutes || minutes < 0 || this.gone) return
+      const threshold = Date.now() - minutes * 60000
+      for (const p of this.pages) {
+        if (p !== this.selected && p !== this.companion && !p.data.pinned && p.lastActive < threshold)
+          p.sleep()
+      }
+    }, 30000)
+    this.sleeper.unref()
+  }
+
+  english() {
+    return this.hooks.settings().language.startsWith('en')
+  }
+  homeTitle() {
+    return this.english() ? 'New tab' : 'Новая вкладка'
+  }
+  private lookup(id: string) {
+    return this.pages.find((p) => p.data.id === id)
+  }
+
+  restore(data?: SavedWindow) {
+    if (this.gone) return
+    this.exitPageFullscreen()
+    for (const p of this.pages) p.release()
+    this.pages = []
+    this.selected = this.companion = undefined
+    this.activeRight = false
+    for (const tab of data?.tabs || []) {
+      if (!tab || (tab.url !== '' && !allowed(tab.url))) continue
+      const page = new Page(this, tab.url, tab)
+      this.pages.push(page)
+      if (tab.id === data?.active) this.selected = page
+      if (tab.id === data?.split) this.companion = page
+    }
+    if (!this.pages.length) this.pages.push(new Page(this, ''))
+    this.pages.sort((a, b) => Number(b.data.pinned) - Number(a.data.pinned))
+    this.selected ??= this.pages[0]
+    if (!this.selected?.data.url || !this.companion?.data.url || this.companion === this.selected)
+      this.companion = undefined
+    this.selected?.wake()
+    this.companion?.wake()
+    this.refresh()
+  }
+
+  snapshot(): SavedWindow {
+    return {
+      tabs: this.pages.map((p) => ({ ...p.data, title: p.data.url ? p.data.title : this.homeTitle() })),
+      active: this.selected?.data.id || '',
+      split: this.companion?.data.id,
+    }
+  }
+
+  layout(bounds: Rectangle | null) {
+    this.bounds = bounds
+    this.paint()
+  }
+
+  private paint() {
+    if (this.gone || this.win.isDestroyed()) return
+    const [width, height] = this.win.getContentSize()
+    const b = this.full ? { x: 0, y: 0, width, height } : this.bounds
+    const split = !!this.companion && !this.full
+    for (const p of this.pages) {
+      const view = p.view
+      if (!view || !p.wc) continue
+      if (
+        !b ||
+        b.width < 4 ||
+        b.height < 1 ||
+        p.data.error ||
+        (p !== this.selected && (!split || p !== this.companion))
+      ) {
+        view.setVisible(false)
+        continue
+      }
+      if (split) {
+        const left = Math.floor((b.width - 4) / 2)
+        const right = (p === this.selected) === this.activeRight
+        view.setBounds({ ...b, x: right ? b.x + left + 4 : b.x, width: right ? b.width - left - 4 : left })
+      } else view.setBounds(b)
+      view.setVisible(true)
+    }
+  }
+
+  private refresh() {
+    if (this.gone) return
+    this.paint()
+    this.hooks.changed()
+  }
+
+  pageChanged(page: Page) {
+    if (page.data.error || !page.data.url) {
+      if (page === this.full) this.exitPageFullscreen()
+      if (page === this.selected || page === this.companion) this.companion = undefined
+    }
+    this.refresh()
+  }
+
+  activeWeb(): WebContents | undefined {
+    return this.selected?.data.error ? undefined : this.selected?.wc
+  }
+
+  open(url = '', foreground = true) {
+    if (this.gone || (url && !allowed(url))) return
+    const page = new Page(this, url)
+    this.pages.push(page)
+    if (foreground || !this.selected) this.select(page.data.id)
+    else {
+      page.wake()
+      this.refresh()
+    }
+  }
+
+  navigate(url: string) {
+    if (url !== '' && !allowed(url)) return
+    if (!this.selected) return this.open(url)
+    this.exitPageFullscreen()
+    if (url) this.selected.load(url)
+    else this.selected.goHome()
+    this.refresh()
+  }
+
+  focused(page: Page) {
+    if (page !== this.companion || this.full) return
+    this.companion = this.selected
+    this.selected = page
+    this.activeRight = !this.activeRight
+    this.hooks.changed()
+  }
+
+  select(id: string) {
+    const page = this.lookup(id)
+    if (!page || this.gone) return
+    if (page !== this.selected) {
+      this.exitPageFullscreen()
+      if (this.selected) this.selected.lastActive = Date.now()
+      if (this.companion) this.companion.lastActive = Date.now()
+      if (this.companion === page) this.focused(page)
+      else {
+        this.companion = undefined
+        this.selected = page
+      }
+    }
+    page.wake()
+    this.refresh()
+    if (this.bounds && !page.data.error && this.win.isFocused()) page.wc?.focus()
+  }
+
+  private remove(page: Page) {
+    const index = this.pages.indexOf(page)
+    if (page === this.full) this.exitPageFullscreen()
+    this.pages.splice(index, 1)
+    if (page === this.companion) this.companion = undefined
+    if (page === this.selected) {
+      this.selected = this.companion || this.pages[index] || this.pages[index - 1]
+      this.companion = undefined
+      this.selected?.wake()
+    }
+    if (!this.selected) this.open()
+    else this.refresh()
+  }
+
+  close(id: string) {
+    const page = this.lookup(id)
+    if (!page || this.gone) return
+    if (page.data.url) this.hooks.closed({ ...page.data, icon: undefined })
+    if (page === this.full) this.exitPageFullscreen()
+    page.release()
+    this.remove(page)
+  }
+
+  pin(id: string) {
+    const page = this.lookup(id)
+    if (!page) return
+    this.pages.splice(this.pages.indexOf(page), 1)
+    page.data.pinned = !page.data.pinned
+    this.pages.splice(this.pinnedCount(), 0, page)
+    this.refresh()
+  }
+
+  private pinnedCount() {
+    return this.pages.filter((p) => p.data.pinned).length
+  }
+
+  private insert(page: Page, index: number) {
+    const boundary = this.pinnedCount()
+    const requested = Number.isFinite(index) ? Math.trunc(index) : this.pages.length
+    const place = page.data.pinned
+      ? Math.min(boundary, Math.max(0, requested))
+      : Math.max(boundary, requested)
+    this.pages.splice(place, 0, page)
+  }
+
+  move(id: string, index: number) {
+    const page = this.lookup(id)
+    if (!page) return
+    this.pages.splice(this.pages.indexOf(page), 1)
+    this.insert(page, index)
+    this.refresh()
+  }
+
+  transfer(id: string, destination: Tabs, index: number) {
+    if (destination === this) return this.move(id, index)
+    if (destination.ses !== this.ses)
+      throw new Error(
+        this.english() ? 'Choose a window of this profile.' : 'Выберите окно того же профиля и режима.',
+      )
+    const page = this.lookup(id)
+    if (!page || this.gone || destination.gone || destination.win.isDestroyed()) return
+    if (page === this.full) this.exitPageFullscreen()
+    if (page.view) {
+      page.view.setVisible(false)
+      this.win.contentView.removeChildView(page.view)
+      destination.win.contentView.addChildView(page.view)
+    }
+    this.remove(page)
+    page.owner = destination
+    destination.insert(page, index)
+    destination.select(id)
+  }
+
+  split(id?: string) {
+    this.exitPageFullscreen()
+    if (this.companion && (!id || id === this.companion.data.id)) {
+      this.companion = undefined
+      this.refresh()
+      return
+    }
+    const page = this.selected
+    if (!page?.data.url || page.data.error)
+      throw new Error(this.english() ? 'Open a site first.' : 'Сначала откройте сайт.')
+    let other = id ? this.lookup(id) : this.pages.find((p) => p !== page && p.data.url && !p.data.error)
+    if (id && (!other || !other.data.url || other.data.error || other === page)) return
+    if (!other) {
+      other = new Page(this, page.data.url)
+      this.pages.push(other)
+    }
+    this.companion = other
+    this.activeRight = false
+    other.wake()
+    this.refresh()
+  }
+
+  pageFullscreen(page: Page) {
+    if (this.selected !== page || !this.bounds) {
+      void page.wc
+        ?.executeJavaScriptInIsolatedWorld(502, [{ code: 'void document.exitFullscreen()' }])
+        .catch(() => {})
+      return
+    }
+    this.full = page
+    if (!this.win.isFullScreen()) {
+      this.pageFullscreenWindow = true
+      this.win.setFullScreen(true)
+    }
+    this.paint()
+  }
+
+  exitPageFullscreen(request = true) {
+    const page = this.full
+    if (!page) return false
+    this.full = undefined
+    if (this.pageFullscreenWindow && !this.win.isDestroyed()) {
+      this.pageFullscreenWindow = false
+      this.win.setFullScreen(false)
+    }
+    if (request)
+      void page.wc
+        ?.executeJavaScriptInIsolatedWorld(502, [
+          { code: 'if (document.fullscreenElement) void document.exitFullscreen()' },
+        ])
+        .catch(() => {})
+    this.paint()
+    return true
+  }
+
+  zoom(delta: number) {
+    const page = this.selected
+    const wc = this.activeWeb()
+    if (!page || !wc || !Number.isFinite(delta)) return
+    const next = clampZoom(delta ? 100 * wc.getZoomFactor() + delta : this.hooks.settings().defaultZoom)
+    wc.setZoomFactor(next / 100)
+    page.data.zoom = next
+    this.hooks.changed()
+  }
+
+  back() {
+    this.selected?.back()
+  }
+  forward() {
+    this.selected?.forward()
+  }
+  reload() {
+    if (!this.selected?.data.url) return
+    if (this.selected.data.error || !this.activeWeb()) this.navigate(this.selected.data.url)
+    else this.activeWeb()?.reload()
+  }
+  stop() {
+    this.activeWeb()?.stop()
+  }
+  find(text: string, forward = true, next = false) {
+    if (text) this.activeWeb()?.findInPage(text, { forward, findNext: next })
+    else this.stopFind()
+  }
+  stopFind() {
+    this.activeWeb()?.stopFindInPage('clearSelection')
+  }
+
+  menu(id: string) {
+    const p = this.lookup(id)
+    if (!p || this.win.isDestroyed()) return
+    const en = this.english()
+    const { url, muted, pinned } = p.data
+    const menu: MenuItemConstructorOptions[] = [
+      { label: en ? 'New tab' : 'Новая вкладка', click: () => this.open() },
+      { label: en ? 'Duplicate' : 'Дублировать', click: () => this.open(url) },
+      { label: pinned ? (en ? 'Unpin' : 'Открепить') : en ? 'Pin' : 'Закрепить', click: () => this.pin(id) },
+      {
+        label: muted ? (en ? 'Unmute tab' : 'Включить звук') : en ? 'Mute tab' : 'Выключить звук',
+        enabled: !!url,
+        click: () => {
+          p.data.muted = !muted
+          p.wc?.setAudioMuted(!muted)
+          this.hooks.changed()
+        },
+      },
+      {
+        label: en ? 'Move to new window' : 'Перенести в новое окно',
+        click: () => this.hooks.command('detach', id),
+      },
+      {
+        label: en ? 'Copy address' : 'Скопировать адрес',
+        enabled: !!url,
+        click: () => clipboard.writeText(url),
+      },
+      separator,
+      {
+        label: en ? 'Close other tabs' : 'Закрыть другие вкладки',
+        enabled: this.pages.some((x) => !x.data.pinned && x !== p),
+        click: () => {
+          for (const x of [...this.pages]) if (x !== p && !x.data.pinned) this.close(x.data.id)
+        },
+      },
+      { label: en ? 'Close tab' : 'Закрыть вкладку', click: () => this.close(id) },
+    ]
+    Menu.buildFromTemplate(menu).popup({ window: this.win })
+  }
+
+  context(page: Page, params: ContextMenuParams) {
+    const wc = page.wc
+    if (!wc || this.win.isDestroyed()) return
+    if (page !== this.selected && page !== this.companion) this.select(page.data.id)
+    else if (page === this.companion) this.focused(page)
+    const en = this.english()
+    const { linkURL, srcURL, editFlags: flags, selectionText } = params
+    const menu: MenuItemConstructorOptions[] = []
+    if (allowed(linkURL))
+      menu.push(
+        {
+          label: en ? 'Open link in new tab' : 'Открыть ссылку в новой вкладке',
+          click: () => this.open(linkURL, false),
+        },
+        {
+          label: en ? 'Open link in new window' : 'Открыть ссылку в новом окне',
+          click: () => this.hooks.command('newWindow', linkURL),
+        },
+        {
+          label: en ? 'Copy link address' : 'Скопировать адрес ссылки',
+          click: () => clipboard.writeText(linkURL),
+        },
+        { label: en ? 'Download link' : 'Скачать по ссылке', click: () => page.wc?.downloadURL(linkURL) },
+        separator,
+      )
+    if (params.mediaType === 'image' && allowed(srcURL))
+      menu.push(
+        {
+          label: en ? 'Open image in new tab' : 'Открыть изображение в новой вкладке',
+          click: () => this.open(srcURL),
+        },
+        {
+          label: en ? 'Copy image' : 'Скопировать изображение',
+          click: () => page.wc?.copyImageAt(params.x, params.y),
+        },
+        { label: en ? 'Save image' : 'Сохранить изображение', click: () => page.wc?.downloadURL(srcURL) },
+        separator,
+      )
+    if (params.isEditable)
+      menu.push(
+        { label: en ? 'Undo' : 'Отменить', enabled: flags.canUndo, click: () => page.wc?.undo() },
+        { label: en ? 'Redo' : 'Повторить', enabled: flags.canRedo, click: () => page.wc?.redo() },
+        separator,
+        { label: en ? 'Cut' : 'Вырезать', enabled: flags.canCut, click: () => page.wc?.cut() },
+        { label: en ? 'Copy' : 'Копировать', enabled: flags.canCopy, click: () => page.wc?.copy() },
+        {
+          label: en ? 'Paste' : 'Вставить',
+          enabled: flags.canPaste,
+          click: () => {
+            page.edited = true
+            page.wc?.paste()
+          },
+        },
+        {
+          label: en ? 'Select all' : 'Выделить всё',
+          enabled: flags.canSelectAll,
+          click: () => page.wc?.selectAll(),
+        },
+      )
+    else if (selectionText.trim())
+      menu.push(
+        { label: en ? 'Copy' : 'Копировать', click: () => page.wc?.copy() },
+        {
+          label: en ? 'Search the web' : 'Найти в интернете',
+          click: () => this.hooks.command('search', selectionText.trim().slice(0, 2048)),
+        },
+      )
+    else
+      menu.push(
+        { label: en ? 'Back' : 'Назад', enabled: !!page.data.back, click: () => this.back() },
+        { label: en ? 'Forward' : 'Вперёд', enabled: !!page.data.forward, click: () => this.forward() },
+        { label: en ? 'Reload' : 'Обновить', click: () => this.reload() },
+        separator,
+        { label: en ? 'Bookmark' : 'В закладки', click: () => this.hooks.command('bookmark') },
+        { label: en ? 'Reader mode' : 'Режим чтения', click: () => this.hooks.command('reader') },
+        { label: en ? 'Screenshot' : 'Снимок страницы', click: () => this.hooks.command('capture') },
+        { label: en ? 'Print…' : 'Печать…', click: () => page.wc?.print() },
+      )
+    Menu.buildFromTemplate(menu).popup({ window: this.win })
+  }
+
+  destroy() {
+    if (this.gone) return
+    this.gone = true
+    clearInterval(this.sleeper)
+    this.win.removeListener('resize', this.resize)
+    for (const page of this.pages) page.release()
+    this.pages = []
+    this.selected = this.companion = this.full = undefined
+  }
+}

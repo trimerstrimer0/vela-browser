@@ -1,0 +1,71 @@
+{
+  "name": "vela",
+  "productName": "Vela",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Vela — персональный браузер для Windows",
+  "main": "dist/main.cjs",
+  "author": "Vela Browser",
+  "license": "UNLICENSED",
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "start": "npm run build && electron .",
+    "test": "npm run typecheck && npm run build && node test/address.cjs && node test/storage.cjs && node test/protection.cjs && node test/tabs.cjs && node test/extras.cjs && node test/update.cjs && node test/shell.cjs",
+    "dist": "npm run typecheck && npm run build && install-electron && electron-builder --win nsis --x64 --publish never"
+  },
+  "build": {
+    "appId": "studio.vela.browser",
+    "productName": "Vela",
+    "asar": true,
+    "afterPack": "./tools/fuses.cjs",
+    "electronDist": "node_modules/electron/dist",
+    "files": [
+      "dist/**",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "icon": "assets/vela.ico",
+      "target": [
+        "nsis"
+      ],
+      "artifactName": "Vela-Setup-${version}-${arch}.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "runAfterFinish": false,
+      "installerLanguages": [
+        "ru_RU",
+        "en_US"
+      ]
+    },
+    "compression": "normal"
+  },
+  "devDependencies": {
+    "@electron/fuses": "2.1.3",
+    "@fontsource-variable/inter": "5.3.2",
+    "@mozilla/readability": "0.6.0",
+    "@resvg/resvg-js": "2.6.2",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "htmlparser2": "12.0.0",
+    "lucide-react": "1.91.0",
+    "png-to-ico": "3.0.2",
+    "prettier": "3.10.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "simple-icons": "16.41.0",
+    "tldts": "7.6.8",
+    "typescript": "7.0.2"
+  }
+}

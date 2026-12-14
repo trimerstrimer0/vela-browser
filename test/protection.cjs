@@ -1,0 +1,182 @@
+// node test/protection.cjs. Only uses temporary profiles and the local HTTP server.
+const fs = require('node:fs')
+const path = require('node:path')
+const http = require('node:http')
+const assert = require('node:assert/strict')
+const { spawnSync } = require('node:child_process')
+const { setTimeout: delay } = require('node:timers/promises')
+if (!process.versions.electron) {
+  const root = path.join(__dirname, '..')
+  const dir = fs.mkdtempSync(path.join(root, '.protection-test-'))
+  try {
+    require('esbuild').buildSync({
+      stdin: {
+        contents:
+          'export { Store } from "./src/main/store"; export { Protection } from "./src/main/protection"',
+        resolveDir: root,
+      },
+      bundle: true,
+      platform: 'node',
+      external: ['electron'],
+      outfile: path.join(dir, 'core.cjs'),
+    })
+    const run = spawnSync(require('electron'), [__filename, dir], { stdio: 'inherit', timeout: 45000 })
+    if (run.error) throw run.error
+    process.exitCode = run.status ?? 1
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
+  }
+} else {
+  const { app, BrowserWindow, session } = require('electron')
+  const dir = process.argv[2]
+  app.setPath('userData', dir)
+  app.disableHardwareAcceleration()
+  app.commandLine.appendSwitch(
+    'host-resolver-rules',
+    'MAP *.doubleclick.net 127.0.0.1, MAP *.statcounter.com 127.0.0.1',
+  )
+  app.commandLine.appendSwitch('no-proxy-server')
+  app
+    .whenReady()
+    .then(async () => {
+      const { Store, Protection } = require(path.join(dir, 'core.cjs'))
+      const store = new Store(dir, false)
+      store.set({ downloadDir: dir, askDownload: false })
+      const ses = session.fromPartition('persist:protection-test')
+      let changes = 0
+      const manager = new Protection(ses, store, () => changes++)
+      const win = new BrowserWindow({
+        show: false,
+        webPreferences: { session: ses, sandbox: true, contextIsolation: true, nodeIntegration: false },
+      })
+      const web = win.webContents
+
+      let trackingRequests = 0
+      const chunk = Buffer.alloc(65536, 'A')
+      const server = http.createServer((req, res) => {
+        res.setHeader('Access-Control-Allow-Origin', '*')
+        if (req.url === '/file') {
+          res.writeHead(200, {
+            'Content-Disposition': 'attachment; filename="sample.txt"',
+            'Content-Length': chunk.length * 32,
+          })
+          let count = 0
+          const timer = setInterval(() => {
+            res.write(chunk)
+            if (++count === 32) {
+              clearInterval(timer)
+              res.end()
+            }
+          }, 35)
+          res.on('close', () => clearInterval(timer))
+        } else if (req.url === '/metric') {
+          trackingRequests++
+          res.end('ok')
+        } else if (req.url.startsWith('/cookie/')) {
+          res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1:' + server.address().port)
+          res.setHeader('Access-Control-Allow-Credentials', 'true')
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('Set-Cookie', 'probe=' + req.url.slice(8) + '; Path=/; Secure; SameSite=None')
+          res.end(req.headers.cookie || '')
+        } else {
+          res.setHeader('Set-Cookie', 'profile=vela; Path=/')
+          res.setHeader('Content-Type', 'text/html; charset=utf-8')
+          res.end('<!doctype html><title>Vela</title><script>localStorage.setItem("test", "test")</script>')
+        }
+      })
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const port = server.address().port
+      const url = 'http://127.0.0.1:' + port
+      const wait = async (fn) => {
+        for (let n = 0; n < 150; n++) {
+          if (fn()) return
+          await delay(50)
+        }
+        throw new Error('Timed out waiting for ' + fn + ' ' + JSON.stringify(store.data().downloads))
+      }
+      await web.loadURL(url + '/')
+      assert.equal((await ses.cookies.get({ url }))[0].value, 'vela')
+      assert.equal(await web.executeJavaScript('localStorage.getItem("test")'), 'test')
+      manager.permission(url + '/x', 'notifications', true)
+      assert.equal(await web.executeJavaScript('Notification.permission'), 'granted')
+      manager.permission(url, 'notifications', false)
+      assert.equal(await web.executeJavaScript('Notification.permission'), 'denied')
+      manager.permission(url, 'notifications', null)
+      assert.equal(store.decision(url, 'notifications'), undefined)
+      assert.throws(() => manager.permission('file:///tmp', 'media', true))
+      assert.throws(() => manager.permission(url, 'openExternal', true))
+      console.log('PASS persistent Chromium permissions, revocation and invalid inputs')
+      const fetchMetric = (host) =>
+        web.executeJavaScript(
+          'fetch(' +
+            JSON.stringify('http://test.' + host + ':' + port + '/metric') +
+            ').then(r=>r.text()).catch(()=>"blocked")',
+        )
+      for (const host of ['doubleclick.net', 'statcounter.com'])
+        assert.equal(await fetchMetric(host), 'blocked')
+      assert.equal(trackingRequests, 0)
+      store.set({ blockAds: false, blockTrackers: false })
+      for (const host of ['doubleclick.net', 'statcounter.com']) assert.equal(await fetchMetric(host), 'ok')
+      assert.equal(trackingRequests, 2)
+      console.log('PASS local ad and tracker filtering and live settings changes')
+      // Both origins use the same loopback server. Chromium treats localhost and 127.0.0.1
+      // as distinct, trustworthy sites, allowing Secure cookies without a test certificate.
+      const third = 'http://localhost:' + port
+      const cookieProbe = (origin, value) =>
+        web.executeJavaScript(
+          'fetch(' +
+            JSON.stringify(origin + '/cookie/' + value) +
+            ', {credentials:"include"}).then(r=>r.text())',
+        )
+      const storedProbe = async (origin) => (await ses.cookies.get({ url: origin, name: 'probe' }))[0]?.value
+      store.set({ blockCookies: false })
+      assert.equal(await cookieProbe(third, 'before'), '')
+      assert.equal(await storedProbe(third), 'before')
+      assert.equal(await cookieProbe(third, 'allowed'), 'probe=before')
+      store.set({ blockCookies: true })
+      assert.equal(await cookieProbe(third, 'blocked'), '')
+      assert.equal(await storedProbe(third), 'allowed')
+      assert.equal(await cookieProbe(url, 'first'), 'profile=vela')
+      assert.equal(await storedProbe(url), 'first')
+      store.set({ blockCookies: false })
+      assert.equal(await cookieProbe(third, 'after'), 'probe=allowed')
+      assert.equal(await storedProbe(third), 'after')
+      store.set({ blockCookies: true })
+      console.log('PASS third-party Cookie and Set-Cookie filtering, first-party access and live toggles')
+      const first = () => store.data().downloads[0]
+      fs.writeFileSync(path.join(dir, 'sample.txt'), 'original')
+      web.downloadURL(url + '/file')
+      await wait(() => first()?.received > 0)
+      const id = first().id
+      manager.download(id, 'pause')
+      await wait(() => first().state === 'paused')
+      manager.download(id, 'resume')
+      await wait(() => first().state === 'completed')
+      assert.equal(first().received, chunk.length * 32)
+      assert.equal(fs.readFileSync(path.join(dir, 'sample.txt'), 'utf8'), 'original')
+      assert.equal(fs.statSync(path.join(dir, 'sample (1).txt')).size, chunk.length * 32)
+      web.downloadURL(url + '/file')
+      await wait(() => first().id !== id)
+      manager.download(first().id, 'cancel')
+      await wait(() => first().state === 'cancelled')
+      manager.download(first().id, 'remove')
+      assert.equal(first().id, id)
+      assert.ok(changes > 3)
+      console.log('PASS real Chromium downloads, collision handling, pause, resume, cancellation and removal')
+      await manager.clear(['cookies', 'cache', 'permissions', 'downloads', 'history'])
+      assert.equal((await ses.cookies.get({ url })).length, 0)
+      assert.equal(await web.executeJavaScript('localStorage.getItem("test")'), null)
+      assert.equal(store.data().downloads.length, 0)
+      assert.ok(fs.existsSync(path.join(dir, 'sample (1).txt')))
+      win.destroy()
+      manager.dispose()
+      store.close()
+      server.close()
+      console.log('PASS real cookies, site storage and download-list clearing without deleting files')
+      app.exit(0)
+    })
+    .catch((e) => {
+      console.error(e)
+      app.exit(1)
+    })
+}

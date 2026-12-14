@@ -1,0 +1,492 @@
+.vela-library {
+  --vl-danger: color-mix(in srgb, #ff545f 76%, var(--text));
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--bar);
+  border-left: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+  user-select: none;
+  -webkit-app-region: no-drag;
+  & * {
+    box-sizing: border-box;
+  }
+  & svg {
+    flex: none;
+  }
+  & button,
+  & input,
+  & select,
+  & textarea {
+    font: inherit;
+    color: inherit;
+    border: 0;
+    background: transparent;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+  }
+  & textarea,
+  & input {
+    user-select: text;
+    outline: 0;
+    caret-color: var(--accent);
+  }
+  & textarea {
+    resize: none;
+  }
+  & input::placeholder,
+  & textarea::placeholder {
+    color: var(--muted);
+  }
+  & button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    cursor: pointer;
+    border-radius: 6px;
+    transition:
+      background-color 120ms,
+      color 120ms;
+  }
+  & button:disabled {
+    opacity: 0.48;
+    cursor: default;
+  }
+  & button:not(:disabled):hover {
+    background: var(--hover);
+  }
+  & button:focus-visible,
+  & select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  & .vl-icon {
+    width: 28px;
+    height: 28px;
+    flex: none;
+    color: var(--muted);
+  }
+  & .vl-icon:not(:disabled):hover {
+    color: var(--text);
+  }
+  & .vl-danger:not(:disabled):hover {
+    color: var(--vl-danger);
+  }
+  & .vl-header {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 10px;
+    padding: 14px 13px 11px 20px;
+  }
+  & .vl-header > svg {
+    color: var(--accent);
+  }
+  & h2 {
+    font-size: 16px;
+    font-weight: 600;
+    flex: 1;
+    letter-spacing: -0.4px;
+    margin: 0;
+    line-height: 1.4;
+  }
+  & h3 {
+    font-size: 12px;
+    font-weight: 550;
+    margin: 14px 10px 5px;
+    color: var(--muted);
+  }
+  & .vl-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 0 10px 10px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line) transparent;
+  }
+  & .vl-tools {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 3px 16px 13px;
+    border-bottom: 1px solid var(--line);
+  }
+  & .vl-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    justify-content: flex-end;
+  }
+  & .vl-search,
+  & .vl-field,
+  & .vl-select,
+  & .vl-entry,
+  & .vl-editor textarea {
+    display: flex;
+    align-items: center;
+    background: var(--bg);
+    box-shadow: inset 0 0 0 1px var(--line);
+    border-radius: 8px;
+    flex: 1;
+    min-width: 0;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 10px;
+    gap: 8px;
+  }
+  & .vl-search {
+    padding-right: 5px;
+  }
+  & .vl-search input {
+    flex: 1;
+    height: 32px;
+    font-size: 12.5px;
+  }
+  & .vl-search > svg,
+  & .vl-select > svg {
+    color: var(--muted);
+  }
+  & .vl-search:focus-within,
+  & .vl-entry:focus-within,
+  & .vl-editor textarea:focus,
+  & .vl-field:focus {
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  & .vl-select {
+    background: var(--card);
+    position: relative;
+    min-height: 30px;
+    height: 30px;
+  }
+  & .vl-select select {
+    appearance: none;
+    cursor: pointer;
+    position: absolute;
+    inset: 0;
+    padding: 0 32px 0 34px;
+    font-size: 12px;
+    text-overflow: ellipsis;
+    border-radius: 7px;
+  }
+  & .vl-select option {
+    background: var(--card);
+    color: var(--text);
+  }
+  & .vl-select > svg:last-child {
+    margin-left: auto;
+    pointer-events: none;
+  }
+  & .vl-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    padding-right: 5px;
+    border-radius: 7px;
+  }
+  & .vl-scroll > div:first-child > .vl-row:first-child {
+    margin-top: 7px;
+  }
+  & .vl-row:is(:hover, :focus-within) {
+    background: var(--hover);
+  }
+  & .vl-main {
+    flex: 1;
+    gap: 11px;
+    padding: 9px 10px;
+    justify-content: flex-start;
+    text-align: left;
+  }
+  & .vl-main:not(:disabled):hover {
+    background: transparent;
+  }
+  & .vl-main > :first-child:not(.vl-info) {
+    flex-shrink: 0;
+  }
+  & .vl-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+  & .vl-info > span,
+  & .vl-info > small,
+  & .vl-info > time {
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow: hidden;
+    text-align: left;
+    unicode-bidi: plaintext;
+  }
+  & .vl-info > span {
+    font-weight: 500;
+    font-size: 12.5px;
+  }
+  & .vl-info > small,
+  & .vl-info > time {
+    font-size: 11.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  & .vl-info > small:empty {
+    display: none;
+  }
+  & .vl-dot {
+    padding: 0 2px;
+  }
+  & .vl-rowtools {
+    display: flex;
+    opacity: 0;
+  }
+  & .vl-row:is(:hover, :focus-within) .vl-rowtools {
+    opacity: 1;
+  }
+  & .vl-markers {
+    pointer-events: none;
+    position: absolute;
+    right: 14px;
+    display: flex;
+    gap: 7px;
+    color: var(--muted);
+  }
+  & .vl-markers > svg:first-child {
+    color: var(--accent);
+  }
+  & .vl-row:is(:hover, :focus-within) .vl-markers {
+    opacity: 0;
+  }
+  & .vl-transfer {
+    padding: 9px 5px 9px 10px;
+  }
+  & .vl-transfer > svg {
+    color: var(--muted);
+    margin-right: 10px;
+  }
+  & .vl-transfer .vl-info {
+    margin-right: 5px;
+  }
+  & .vl-transfer progress {
+    display: block;
+    width: 100%;
+    height: 3px;
+    margin-top: 5px;
+    border: none;
+    border-radius: 2px;
+    overflow: hidden;
+    accent-color: var(--accent);
+  }
+  & .vl-transfer progress::-webkit-progress-bar {
+    background: var(--line);
+  }
+  & .vl-transfer progress::-webkit-progress-value {
+    background: var(--accent);
+  }
+  & .vl-note {
+    margin: 5px 0;
+  }
+  & .vl-note .vl-info > span {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  & .vl-note time {
+    margin-top: 3px;
+    font-size: 11px;
+  }
+  & .vl-foot {
+    display: flex;
+    padding: 11px 16px;
+    gap: 8px;
+    border-top: 1px solid var(--line);
+  }
+  & .vl-foot button,
+  & .vl-actions button:not(.vl-icon),
+  & .vl-more,
+  & .vl-prompts button {
+    font-size: 12px;
+    min-height: 31px;
+    padding: 6px 12px;
+    background: var(--card);
+    box-shadow: inset 0 0 0 1px var(--line);
+    font-weight: 500;
+  }
+  & .vl-foot button {
+    flex: 1;
+  }
+  & .vl-more {
+    width: 100%;
+    margin-top: 6px;
+  }
+  & .vl-notice,
+  & .vl-caption {
+    color: var(--muted);
+    font-size: 11.5px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+  & .vl-notice {
+    padding: 9px 18px;
+    background: color-mix(in srgb, var(--accent) 8%, var(--bar));
+  }
+  & .vl-caption {
+    padding: 8px 10px;
+  }
+  & .vl-hint {
+    margin: 0 auto;
+    padding: clamp(28px, 10vh, 96px) 15px 24px;
+    max-width: 296px;
+    display: flex;
+    align-items: center;
+    flex-direction: column;
+    gap: 8px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+  & .vl-hint > svg {
+    margin-bottom: 4px;
+  }
+  & .vl-hint strong {
+    color: var(--text);
+    font-weight: 550;
+    font-size: 14px;
+    letter-spacing: -0.2px;
+  }
+  & .vl-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    margin: 3px 0;
+    border-radius: 8px;
+    background: var(--card);
+    font-size: 12px;
+  }
+  & .vl-actions button.vl-delete {
+    color: var(--vl-danger);
+    background: color-mix(in srgb, var(--vl-danger) 9%, var(--card));
+  }
+  & .vl-actions button.vl-primary {
+    background: var(--accent);
+    color: #090c16;
+    font-weight: 600;
+  }
+  & .vl-actions button.vl-primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 85%, white);
+  }
+  & .vl-editor {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 6px 15px 15px;
+    gap: 10px;
+  }
+  & .vl-editor textarea {
+    padding: 13px;
+    line-height: 1.65;
+    width: 100%;
+  }
+  & .vl-source {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 2px 17px 10px;
+    padding: 10px 8px 10px 12px;
+    border-radius: 8px;
+    background: var(--card);
+  }
+  & .vl-conversation {
+    padding: 8px 17px;
+    user-select: text;
+  }
+  & .vl-prompts {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  & .vl-prompts button {
+    justify-content: flex-start;
+    text-align: left;
+    background: transparent;
+    border-radius: 7px;
+  }
+  & .vl-asked,
+  & .vl-answer {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.6;
+  }
+  & .vl-asked {
+    margin: 0 0 14px 21px;
+    padding: 9px 13px;
+    background: color-mix(in srgb, var(--accent) 13%, var(--bar));
+    border-radius: 10px 10px 2px 10px;
+  }
+  & .vl-compose {
+    padding: 6px 16px 16px;
+  }
+  & .vl-compose .vl-caption {
+    padding: 0 0 10px;
+  }
+  & .vl-entry {
+    padding: 9px 7px 9px 12px;
+    height: 84px;
+    align-items: flex-end;
+  }
+  & .vl-entry textarea {
+    height: 100%;
+    flex: 1;
+    line-height: 1.5;
+  }
+  & .vl-entry .vl-icon {
+    color: var(--accent);
+  }
+  & .vl-busy {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 20px 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  & .vl-spin {
+    animation: vl-spin 900ms linear infinite;
+  }
+}
+@keyframes vl-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vela-library .vl-spin {
+    animation: none;
+  }
+  .vela-library button {
+    transition: none;
+  }
+}
+@media (hover: none) {
+  .vela-library .vl-rowtools {
+    opacity: 1;
+  }
+  .vela-library .vl-markers {
+    display: none;
+  }
+}

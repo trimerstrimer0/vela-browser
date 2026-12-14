@@ -1,0 +1,122 @@
+// node test/storage.cjs
+const fs = require('node:fs')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+const root = path.join(__dirname, '..')
+const testDir = fs.mkdtempSync(path.join(root, '.storage-test-'))
+const dbDir = path.join(testDir, 'profile-1')
+let s, other, memory
+try {
+  const entry = path.join(testDir, 'store.cjs')
+  require('esbuild').buildSync({
+    entryPoints: [path.join(root, 'src/main/store.ts')],
+    bundle: true,
+    platform: 'node',
+    outfile: entry,
+  })
+  const { Store } = require(entry)
+  s = new Store(dbDir, false)
+  const seed = s.data().bookmarks
+  assert.equal(seed.length, 6)
+  assert.equal(seed.filter((row) => row.sidebar).length, 3)
+  s.removeBookmark(seed[0].id)
+  s.set({ theme: 'light', restore: false, engine: 'Bing', sleepMinutes: 2, bogus: 'no' })
+  s.set({ restore: 'oops!' })
+  assert.equal(s.settings().restore, false)
+  assert.equal(s.settings().bogus, undefined)
+  const tab = { id: 'a', title: 'Статья о вёслах', url: 'https://site.example/news', pinned: true }
+  const windows = [{ active: 'a', tabs: [tab] }]
+  s.saveSession(windows)
+  s.visit(tab.url, tab.title)
+  s.visit('https://site.example/other', 'News')
+  s.visit('https://other.example/news', 'Bitcoin')
+  s.visit('file:///sensitive.txt', 'Private')
+  assert.equal(s.data('ВЁСЛА').history[0].url, tab.url)
+  assert.equal(s.data('bitCOin').history.length, 1)
+  assert.equal(s.data('news').history.length, 3)
+  assert.equal(s.data().frequent[0].title, 'News')
+  assert.equal(s.data().history.length, 3)
+  s.addClosed(tab)
+  s.addClosed({ ...tab, id: 'b' })
+  assert.equal(s.takeClosed().id, 'b')
+  s.forget(s.data().history[0].id)
+  s.note(undefined, 'Один')
+  s.note(s.data().notes[0].id, 'Два')
+  s.bookmark({ title: 'Hi <A & B>', url: tab.url, favorite: true, sidebar: true, folder: 'A & B' })
+  assert.throws(() => s.bookmark({ title: 'Bad', url: 'javascript:alert(1)' }))
+  assert.throws(() => s.bookmark({ ...s.data().bookmarks.at(-1), folder: 'rollback', url: seed[1].url }))
+  assert.ok(!s.data().folders.includes('rollback'))
+  s.setDecision('https://site.example', 'media', false)
+  s.recordDownload({
+    id: '1',
+    name: 'file.txt',
+    path: '',
+    state: 'paused',
+    received: 10,
+    total: 20,
+    time: Date.now(),
+  })
+  s.close()
+  s = new Store(dbDir, false)
+  assert.equal(
+    s.data().bookmarks.some((b) => b.url === seed[0].url),
+    false,
+  )
+  assert.deepEqual(s.session(), windows)
+  assert.equal(s.settings().engine, 'Bing')
+  assert.equal(s.settings().theme, 'light')
+  assert.equal(s.data().history.length, 2)
+  assert.equal(s.data().notes[0].text, 'Два')
+  assert.equal(s.data().downloads[0].state, 'interrupted')
+  assert.equal(s.decision('https://site.example', 'media'), false)
+  assert.equal(s.data().closed[0].url, tab.url)
+  console.log(
+    'PASS SQLite persistence, Russian search, recent tabs, notes, permission and interrupted transfers',
+  )
+  other = new Store(path.join(testDir, 'profile-2'), false)
+  assert.equal(other.data().history.length, 0)
+  assert.equal(other.data().notes.length, 0)
+  assert.deepEqual(other.session(), [])
+  const exported = path.join(testDir, 'export.html')
+  s.exportHtml(exported)
+  assert.ok(fs.readFileSync(exported, 'utf8').includes('Hi &lt;A &amp; B&gt;'))
+  assert.equal(other.importHtml(exported), 1)
+  assert.equal(other.importHtml(exported), 0)
+  assert.equal(other.data().bookmarks.at(-1).folder, 'A & B')
+  other.removeFolder('A & B')
+  assert.equal(other.data().bookmarks.at(-1).folder, '')
+  const input = path.join(testDir, 'import.html')
+  fs.writeFileSync(
+    input,
+    '<DL><p><DT><H3>Работа</H3><DL><p><DT><H3>Важное</H3><DL><p><DT><A HREF="https://read.example/">Читать</A><DT><A HREF="data:text/plain,example">ignore</A></DL></DL></DL>',
+  )
+  assert.equal(other.importHtml(input), 1)
+  assert.equal(other.data().bookmarks.at(-1).folder, 'Работа / Важное')
+  console.log('PASS profile separation, folder rollback, safe HTML bookmark import, deduplication and export')
+  const privateDir = path.join(testDir, 'private')
+  memory = new Store(privateDir, true)
+  memory.visit(tab.url, tab.title)
+  memory.addClosed(tab)
+  memory.saveSession(windows)
+  memory.note(undefined, 'private note')
+  assert.equal(memory.data().history.length, 0)
+  assert.equal(memory.data().closed.length, 0)
+  assert.deepEqual(memory.session(), [])
+  memory.close()
+  assert.equal(fs.existsSync(privateDir), false)
+  s.clearHistory()
+  s.clearDownloads()
+  s.clearPermissions()
+  assert.equal(s.data().history.length, 0)
+  assert.equal(s.data().closed.length, 0)
+  assert.equal(s.data().downloads.length, 0)
+  assert.equal(s.data().permissions.length, 0)
+  assert.deepEqual(s.session(), [])
+  assert.equal(s.data().notes.length, 1)
+  console.log('PASS in-memory private mode and selective data clearing')
+} finally {
+  s?.close()
+  other?.close()
+  memory?.close()
+  fs.rmSync(testDir, { recursive: true, force: true, maxRetries: 5 })
+}

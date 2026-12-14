@@ -1,0 +1,93 @@
+// Windows-only. Run after npm run dist, or pass the executable from an extracted installer.
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawn, spawnSync } = require('node:child_process')
+const http = require('node:http')
+const { once } = require('node:events')
+const { setTimeout: delay } = require('node:timers/promises')
+const { DatabaseSync } = require('node:sqlite')
+const root = path.resolve(__dirname, '..')
+const executable = path.resolve(process.argv[2] || path.join(root, 'release', 'win-unpacked', 'Vela.exe'))
+async function verify() {
+  assert.equal(process.platform, 'win32')
+  assert.ok(fs.existsSync(executable))
+  const temp = fs.mkdtempSync(path.join(root, '.packaged-test-'))
+  const dir = path.join(temp, 'Profiles', 'default')
+  let requested = false,
+    child
+  const server = http.createServer((req, res) => {
+    if (req.url === '/packaged') requested = true
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end('<!DOCTYPE html><title>Packaged Vela</title><main>Windows smoke test</main>')
+  })
+  try {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const url = 'http://127.0.0.1:' + server.address().port + '/packaged'
+    const entry = path.join(temp, 'store.cjs')
+    require('esbuild').buildSync({
+      entryPoints: [path.join(root, 'src/main/store.ts')],
+      platform: 'node',
+      bundle: true,
+      outfile: entry,
+    })
+    const { Store } = require(entry),
+      store = new Store(dir, false)
+    store.saveSession([{ active: 'fixture', tabs: [{ title: 'Test', id: 'fixture', pinned: false, url }] }])
+    store.close()
+    child = spawn(executable, ['--user-data-dir=' + temp], {
+      windowsHide: false,
+      stdio: 'inherit',
+      env: { ...process.env, APPDATA: temp, LOCALAPPDATA: temp },
+    })
+    const done = once(child, 'exit')
+    const db = new DatabaseSync(path.join(dir, 'vela.sqlite'), { readOnly: true })
+    try {
+      for (let i = 0; i < 240 && child.exitCode === null; i++) {
+        await delay(100)
+        if (
+          requested &&
+          db.prepare('SELECT id FROM visits WHERE url=? AND title=?').get(url, 'Packaged Vela')
+        )
+          break
+      }
+      assert.equal(requested, true, 'Packaged browser did not request the local test page')
+      assert.ok(
+        db.prepare('SELECT id FROM visits WHERE url=? AND title=?').get(url, 'Packaged Vela'),
+        'Expected web document title in SQLite',
+      )
+    } finally {
+      db.close()
+    }
+    const closed = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '$p=Get-Process -Id ' +
+          child.pid +
+          ';for($i=0;$i -lt 60;$i++){ $p.Refresh(); if($p.MainWindowHandle -ne 0){break};Start-Sleep -Milliseconds 100 }; $p.CloseMainWindow()',
+      ],
+      { windowsHide: true, encoding: 'utf8' },
+    )
+    assert.match(closed.stdout, /true/i)
+    const [exit] = await Promise.race([done, delay(8000, [-1], { ref: false })])
+    assert.equal(exit, 0)
+    console.log(
+      'PASS packaged Vela.exe, session restore, real HTTP navigation, SQLite history and normal exit',
+    )
+  } finally {
+    if (child && child.exitCode === null) {
+      child.kill()
+      await delay(550)
+    }
+    server.close()
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 12, retryDelay: 300 })
+  }
+}
+verify().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})
