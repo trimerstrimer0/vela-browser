@@ -27,6 +27,7 @@ import {
 } from 'lucide-react'
 import { engines, type State, type Settings } from '../shared'
 import './settings.css'
+import { ImportPanel } from './ImportPanel'
 
 type Props = {
   state: State
@@ -354,6 +355,19 @@ export function Preferences({ state, section, go, call, t }: Props) {
                   'Used in the address bar and on the start page.',
                 ),
               )}
+              {select(
+                'suggestions',
+                t('Подсказки при вводе', 'Typing suggestions'),
+                [
+                  ['popular', t('По популярности', 'Most visited')],
+                  ['recent', t('По истории', 'Most recent')],
+                  ['off', t('Отключены', 'Off')],
+                ],
+                t(
+                  'В адресной строке и на стартовой странице. Используются только история и закладки этого профиля. В инкогнито подсказки отключены.',
+                  'Uses only this profile’s history and bookmarks in the address bar and on the start page. Disabled in private windows.',
+                ),
+              )}
             </Group>
             <Group title={t('Поисковые ярлыки', 'Search shortcuts')}>
               <div className="vp-form">
@@ -461,34 +475,94 @@ export function Preferences({ state, section, go, call, t }: Props) {
         )
       case 'tabs':
         return (
-          <Group>
-            {flag(
-              'restore',
-              t('Восстанавливать сессию', 'Restore the previous session'),
-              p.clearOnExit
-                ? t(
-                    'Сначала отключите очистку данных при выходе в разделе «Приватность».',
-                    'First turn off clearing data on exit in Privacy.',
-                  )
-                : t(
-                    'При запуске открыть вкладки предыдущей сессии.',
-                    'Reopen your previous tabs on startup.',
+          <>
+            <Group>
+              {flag(
+                'restore',
+                t('Восстанавливать сессию', 'Restore the previous session'),
+                p.clearOnExit
+                  ? t(
+                      'Сначала отключите очистку данных при выходе в разделе «Приватность».',
+                      'First turn off clearing data on exit in Privacy.',
+                    )
+                  : t(
+                      'При запуске открыть вкладки предыдущей сессии.',
+                      'Reopen your previous tabs on startup.',
+                    ),
+                state.privateMode || p.clearOnExit,
+              )}
+            </Group>
+            <Group title={t('Экономия памяти', 'Memory saver')}>
+              {select(
+                'sleepMinutes',
+                t('Выгружать неактивные вкладки', 'Unload inactive tabs'),
+                [0, 1, 5, 15, 30, 60, 120].map((minutes) => [
+                  minutes,
+                  minutes ? minutes + t(' мин', ' min') : t('Никогда', 'Never'),
+                ]),
+                t(
+                  'Страница загрузится заново, когда вы к ней вернётесь. Несохранённые изменения могут пропасть.',
+                  'Pages reload when you return. Unsaved changes can be lost.',
+                ),
+              )}
+              {p.sleepMinutes > 0 &&
+                select(
+                  'maxLiveTabs',
+                  t('Сайтов в памяти на окно', 'Sites in memory per window'),
+                  [
+                    [0, t('Без лимита', 'Unlimited')],
+                    [3, '3'],
+                    [5, '5'],
+                    [8, '8'],
+                    [12, '12'],
+                    [20, '20'],
+                  ],
+                  t(
+                    'При превышении лимита Vela начнёт выгружать вкладки, которые не использовались хотя бы 20 секунд.',
+                    'Above this target, Vela starts unloading tabs inactive for at least 20 seconds.',
                   ),
-              state.privateMode || p.clearOnExit,
-            )}
-            {select(
-              'sleepMinutes',
-              t('Выгружать неактивные вкладки', 'Unload inactive tabs'),
-              [0, 5, 15, 30, 60, 120].map((minutes) => [
-                minutes,
-                minutes ? minutes + t(' мин', ' min') : t('Никогда', 'Never'),
-              ]),
-              t(
-                'Страница загрузится заново, когда вы к ней вернётесь. Несохранённые изменения могут пропасть.',
-                'Pages reload when you return. Unsaved changes can be lost.',
-              ),
-            )}
-          </Group>
+                )}
+              <Row
+                title={t('В этом окне', 'In this window')}
+                hint={
+                  t('В памяти — ', 'Loaded — ') +
+                  state.tabs.filter((b) => b.url && !b.sleeping && !b.error).length +
+                  t(' · Выгружено — ', ' · Unloaded — ') +
+                  state.tabs.filter((b) => b.sleeping).length
+                }
+              >
+                <button
+                  className="vp-btn vp-reclaim"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true)
+                    try {
+                      const count = await call('reclaim')
+                      if (typeof count === 'number')
+                        setFeedback(
+                          count
+                            ? t('Выгружено вкладок — ', 'Tabs unloaded — ') + count
+                            : t('Нет вкладок для выгрузки.', 'No eligible tabs to unload.'),
+                        )
+                    } finally {
+                      setBusy(false)
+                    }
+                  }}
+                >
+                  {busy ? t('Проверяем…', 'Checking…') : t('Освободить память', 'Free up memory')}
+                </button>
+              </Row>
+              <div className="vp-form">
+                <p style={{ margin: 0, lineHeight: 1.5, color: 'var(--muted)' }}>
+                  {t(
+                    'Активные и закреплённые вкладки остаются в памяти. Vela также проверяет воспроизведение медиа, загрузки и заполненные формы.',
+                    'Active and pinned tabs stay loaded. Vela also checks media playback, downloads and forms with input.',
+                  )}
+                </p>
+                {feedback && showResult(feedback)}
+              </div>
+            </Group>
+          </>
         )
       case 'privacy':
         return (
@@ -681,6 +755,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
           </Group>
         ) : (
           <>
+            <ImportPanel t={t} call={call} profile={state.profile.name} />
             <Group title={t('Профили на этом компьютере', 'Profiles on this computer')}>
               {state.profiles.map(({ name, id }) => (
                 <Row
@@ -1000,7 +1075,12 @@ export function Preferences({ state, section, go, call, t }: Props) {
           {content()}
         </div>
       </div>
-      <button className="vp-close" title={closeText} aria-label={closeText} onClick={() => go('')}>
+      <button
+        className="vp-close"
+        title={closeText}
+        aria-label={closeText}
+        onClick={() => call('close', state.active)}
+      >
         <X size={18} />
       </button>
       <dialog ref={modal} onCancel={() => setConfirm(null)} aria-labelledby="vp-confirm-title">

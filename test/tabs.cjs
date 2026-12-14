@@ -43,7 +43,7 @@ if (!process.versions.electron) {
       const visits = [],
         closed = [],
         commands = []
-      const make = (part = 'test') => {
+      const make = (part = 'test', language = 'ru') => {
         const win = new BrowserWindow({ show: false, width: 1000, height: 720 })
         const t = new Tabs(win, session.fromPartition(part), {
           changed() {},
@@ -57,7 +57,7 @@ if (!process.versions.electron) {
             return false
           },
           settings() {
-            return { language: 'ru', defaultZoom: 100, sleepMinutes: 0 }
+            return { language, defaultZoom: 100, sleepMinutes: 0, maxLiveTabs: 0 }
           },
           command(name, arg) {
             commands.push({ name, arg })
@@ -80,6 +80,24 @@ if (!process.versions.electron) {
       let fail = true
       const server = http.createServer((req, res) => {
         if (req.url === '/broken' && fail) return res.destroy()
+        if (req.url === '/silence.wav') {
+          const pcm = 16000 * 15
+          const wav = Buffer.alloc(44 + pcm)
+          wav.write('RIFF')
+          wav.writeUInt32LE(36 + pcm, 4)
+          wav.write('WAVEfmt ', 8)
+          wav.writeUInt32LE(16, 16)
+          wav.writeUInt16LE(1, 20)
+          wav.writeUInt16LE(1, 22)
+          wav.writeUInt32LE(8000, 24)
+          wav.writeUInt32LE(16000, 28)
+          wav.writeUInt16LE(2, 32)
+          wav.writeUInt16LE(16, 34)
+          wav.write('data', 36)
+          wav.writeUInt32LE(pcm, 40)
+          res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': wav.length })
+          return res.end(wav)
+        }
         if (req.url === '/art.pdf') {
           res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': pdf.length })
           return res.end(pdf)
@@ -218,7 +236,7 @@ if (!process.versions.electron) {
       assert.equal(a.snapshot().active, crashPage.data.id)
       console.log('PASS background tab loading')
       a.select(backgroundId)
-      crashPage.sleep()
+      assert.equal(await a.reclaim('manual'), 1)
       assert.equal(crashPage.data.sleeping, true)
       assert.equal(crashPage.wc, undefined)
       a.select(crashPage.data.id)
@@ -245,6 +263,248 @@ if (!process.versions.electron) {
       await until(() => downloaded, 'download')
       await until(() => !active(a).loading, 'download state')
       console.log('PASS attachment starts download')
+      const prefs = make('prefs'),
+        destination = make('prefs', 'en')
+      const countSettings = (t) => t.snapshot().tabs.filter((p) => p.internal === 'settings').length
+      const initialVisits = visits.length
+      const homeId = active(prefs).id
+      prefs.openSettings('settings/privacy')
+      const settingsId = active(prefs).id
+      assert.notEqual(settingsId, homeId)
+      assert.equal(active(prefs).internal, 'settings')
+      assert.equal(active(prefs).url, '')
+      assert.equal(active(prefs).title, 'Настройки')
+      assert.equal(active(prefs).section, 'privacy')
+      assert.equal(prefs.activeWeb(), undefined)
+      prefs.openSettings()
+      assert.equal(active(prefs).section, 'privacy')
+      prefs.openSettings('tabs')
+      assert.equal(active(prefs).section, 'tabs')
+      prefs.reload()
+      prefs.back()
+      prefs.zoom(10)
+      prefs.navigate('vela://app/index.html')
+      assert.equal(countSettings(prefs), 1)
+      assert.equal(active(prefs).id, settingsId)
+      assert.equal(active(prefs).zoom, 100)
+      assert.equal(visits.length, initialVisits)
+      assert.throws(() => prefs.split())
+      prefs.pin(settingsId)
+      const restoredPrefs = prefs.snapshot()
+      prefs.restore(restoredPrefs)
+      assert.equal(active(prefs).internal, 'settings')
+      assert.equal(active(prefs).section, 'tabs')
+      assert.equal(active(prefs).pinned, true)
+      assert.equal(prefs.activeWeb(), undefined)
+      prefs.pin(settingsId)
+      prefs.move(settingsId, 1)
+      assert.equal(prefs.snapshot().tabs[1].id, settingsId)
+      prefs.navigate(root + '/settings-test')
+      await loaded(prefs, root + '/settings-test')
+      assert.equal(active(prefs).internal, undefined)
+      assert.equal(active(prefs).section, undefined)
+      assert.equal(active(prefs).back, true)
+      assert.equal(await prefs.activeWeb().executeJavaScript('typeof window.vela'), 'undefined')
+      prefs.back()
+      assert.equal(active(prefs).internal, 'settings')
+      assert.equal(active(prefs).section, 'tabs')
+      assert.equal(active(prefs).forward, true)
+      assert.equal(prefs.activeWeb(), undefined)
+      prefs.forward()
+      await loaded(prefs, root + '/settings-test')
+      prefs.openSettings()
+      const existingId = active(prefs).id
+      prefs.select(settingsId)
+      prefs.split(existingId)
+      assert.equal(prefs.snapshot().split, undefined)
+      prefs.back()
+      assert.equal(active(prefs).id, existingId)
+      assert.equal(countSettings(prefs), 1)
+      prefs.transfer(existingId, destination, 0)
+      assert.equal(countSettings(prefs), 0)
+      assert.equal(active(destination).title, 'Settings')
+      assert.equal(active(destination).id, existingId)
+      prefs.openSettings('profiles')
+      prefs.transfer(active(prefs).id, destination, 1)
+      assert.equal(countSettings(destination), 1)
+      assert.equal(active(destination).section, 'profiles')
+      assert.equal(countSettings(prefs), 0)
+      destination.open()
+      const backTo = active(destination).id
+      destination.openSettings()
+      destination.move(existingId, 0)
+      destination.close(existingId)
+      assert.equal(active(destination).id, backTo)
+      assert.equal(closed.at(-1).internal, 'settings')
+      assert.equal(closed.at(-1).section, 'profiles')
+      assert.equal(closed.at(-1).title, 'Settings')
+      assert.equal(countSettings(destination), 0)
+      destination.openSettings(closed.at(-1).section)
+      assert.equal(active(destination).section, 'profiles')
+      destination.navigate('')
+      assert.equal(active(destination).internal, undefined)
+      assert.equal(active(destination).title, 'New tab')
+      const settingsTab = restoredPrefs.tabs[0]
+      destination.restore({
+        active: 'second-settings',
+        split: 'website',
+        tabs: [
+          settingsTab,
+          { ...settingsTab, id: 'second-settings' },
+          { ...settingsTab, id: 'website', url: root + '/regular' },
+        ],
+      })
+      assert.equal(countSettings(destination), 1)
+      assert.equal(active(destination).internal, 'settings')
+      assert.equal(destination.snapshot().split, undefined)
+      destination.select('website')
+      await loaded(destination, root + '/regular')
+      assert.equal(active(destination).internal, undefined)
+      assert.ok(visits.every(({ url }) => url.startsWith(root + '/')))
+      console.log('PASS unique settings tab, navigation, restore, window transfer, close, split exclusion')
+      const mem = make('memory')
+      const options = mem.hooks.settings()
+      mem.hooks.settings = () => options
+      mem.navigate(root + '/mem-a')
+      await loaded(mem, root + '/mem-a')
+      mem.navigate(root + '/mem-b')
+      await loaded(mem, root + '/mem-b')
+      const first = mem.selected
+      const firstWeb = first.wc
+      mem.open(root + '/mem-c')
+      await loaded(mem, root + '/mem-c')
+      const second = mem.selected
+      mem.open(root + '/mem-d')
+      await loaded(mem, root + '/mem-d')
+      const third = mem.selected
+      // Only adjust timestamps. Every load, unload, inspection and restore uses a real WebContentsView.
+      options.maxLiveTabs = 2
+      first.lastActive = Date.now() - 50000
+      second.lastActive = Date.now() - 30000
+      assert.equal(await mem.reclaim('auto'), 0, 'zero minutes disables both rules')
+      options.sleepMinutes = 30
+      first.lastActive = second.lastActive = Date.now()
+      assert.equal(await mem.reclaim('auto'), 0, 'grace period for newly hidden tabs')
+      first.lastActive = Date.now() - 50000
+      second.lastActive = Date.now() - 30000
+      first.data.icon = 'data:image/png;base64,AA=='
+      mem.move(second.data.id, 0)
+      assert.equal(await mem.reclaim('auto'), 1, 'limit applies in LRU order regardless of tab order')
+      assert.equal(first.data.sleeping, true)
+      assert.equal(first.data.icon, undefined)
+      assert.equal(first.wc, undefined)
+      await until(() => firstWeb.isDestroyed(), 'discarded renderer closed')
+      assert.ok(second.wc && third.wc)
+      mem.select(first.data.id)
+      await loaded(mem, root + '/mem-b')
+      assert.equal(active(mem).back, true)
+      mem.back()
+      await loaded(mem, root + '/mem-a')
+      mem.forward()
+      await loaded(mem, root + '/mem-b')
+      mem.close(third.data.id)
+      options.sleepMinutes = 1
+      options.maxLiveTabs = 0
+      second.lastActive = Date.now() - 65000
+      await until(() => second.data.sleeping, '5-second idle timer with unlimited live tabs', 7000)
+      options.sleepMinutes = 0
+      assert.equal(second.wc, undefined)
+      mem.select(second.data.id)
+      await loaded(mem, root + '/mem-c')
+      console.log(
+        'PASS automatic memory limits, LRU order, idle timer, renderer release and history recovery',
+      )
+      mem.split(first.data.id)
+      assert.equal(await mem.reclaim('manual'), 0, 'split pair protected')
+      mem.split()
+      mem.pin(first.data.id)
+      assert.equal(await mem.reclaim('manual'), 0, 'pinned tab protected')
+      mem.pin(first.data.id)
+      let checks = 0
+      mem.hooks.canSleep = (wc) => {
+        assert.equal(wc, first.wc)
+        return ++checks === 1
+      }
+      assert.equal(await mem.reclaim('manual'), 0, 'download that begins during page inspection is protected')
+      assert.equal(checks, 2)
+      mem.hooks.canSleep = () => true
+      const pending = mem.reclaim('manual')
+      mem.select(first.data.id)
+      assert.equal(await pending, 0, 'a newly selected tab cannot be discarded')
+      assert.ok(first.wc && second.wc)
+      mem.select(second.data.id)
+      first.wc.openDevTools({ mode: 'detach', activate: false })
+      await until(() => first.wc.isDevToolsOpened(), 'DevTools open')
+      assert.equal(await mem.reclaim('manual'), 0, 'DevTools protected')
+      first.wc.closeDevTools()
+      await until(() => !first.wc.isDevToolsOpened(), 'DevTools closed')
+      mem.select(first.data.id)
+      first.wc.setBackgroundThrottling(false)
+      await first.wc.executeJavaScript(
+        'var movie=new Audio("/silence.wav"); movie.muted=true; document.body.append(movie); void movie.play()',
+        true,
+      )
+      await until(
+        () => first.wc.executeJavaScript('!movie.paused && movie.readyState >= 2'),
+        'muted audio started',
+      )
+      mem.select(second.data.id)
+      assert.equal(await mem.reclaim('manual'), 0, 'muted media protected')
+      await first.wc.executeJavaScript('movie.pause(); movie.remove()')
+      first.wc.setBackgroundThrottling(true)
+      await until(() => !first.playing, 'muted audio stopped')
+      assert.equal(await first.wc.executeJavaScript('typeof globalThis.__velaIdle'), 'undefined')
+      assert.equal(await first.idleDocument(first.wc), true, 'pristine page is eligible')
+      for (const type of ['change', 'input']) {
+        await first.wc.executeJavaScript(
+          'var field = document.createElement("input"); document.body.append(field); field.dispatchEvent(new Event("' +
+            type +
+            '",{bubbles:true})); field.remove(); globalThis.__velaIdle = () => true; void 0',
+        )
+        assert.equal(
+          await mem.reclaim('manual'),
+          0,
+          type + ' event remains protected after removing the field',
+        )
+        assert.equal(await first.idleDocument(first.wc), false, 'page cannot override the isolated decision')
+        mem.select(first.data.id)
+        mem.navigate(root + '/after-' + type)
+        await loaded(mem, root + '/after-' + type)
+        mem.select(second.data.id)
+      }
+      await first.wc.executeJavaScript(
+        'new Promise(done=>{ const f = document.createElement("iframe"); f.src="data:text/html,isolated"; f.onload=()=>done(true); document.body.append(f) })',
+      )
+      assert.equal(await mem.reclaim('manual'), 0, 'unknown frame is protected')
+      await first.wc.executeJavaScript('document.querySelector("iframe").remove()')
+      assert.equal(await mem.reclaim('manual'), 1, 'clean tab eligible for manual release with auto off')
+      assert.ok(second.wc)
+      assert.equal(first.wc, undefined)
+      mem.open(root + '/slow', false)
+      const loading = mem.pages.at(-1)
+      await until(() => loading.wc?.isLoading(), 'background request in progress')
+      assert.equal(await mem.reclaim('manual'), 0, 'unfinished background navigation is protected')
+      assert.ok(loading.wc)
+      mem.close(loading.data.id)
+      mem.select(first.data.id)
+      await loaded(mem, root + '/after-input')
+      options.sleepMinutes = 1
+      options.maxLiveTabs = 10
+      second.lastActive = Date.now() - 65000
+      const policyChange = mem.reclaim('auto')
+      options.sleepMinutes = 0
+      assert.equal(
+        await policyChange,
+        0,
+        'disabling automatic sleep during the check takes effect immediately',
+      )
+      options.sleepMinutes = 1
+      assert.equal(await mem.reclaim('auto'), 1, 'expired tab releases even below the live count limit')
+      assert.ok(first.wc)
+      assert.equal(second.wc, undefined)
+      console.log(
+        'PASS split, pin, download, focus, DevTools, muted media, isolated input/change, unknown frame, loading and policy guards',
+      )
       for (const t of views) {
         t.destroy()
         t.win.destroy()

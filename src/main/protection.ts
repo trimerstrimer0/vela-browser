@@ -1,121 +1,22 @@
-import { app, BrowserWindow, dialog, shell, type DownloadItem, type Session } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  shell,
+  type DownloadItem,
+  type Session,
+  type WebContents,
+} from 'electron'
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { basename, extname, isAbsolute, join } from 'node:path'
-import { getDomain } from 'tldts'
+import { blockRequest, site } from './native'
 import type { Download } from '../shared'
 import type { Store } from './store'
 
-// Local network rules. No blocklist lookups or browsing data leave the device.
-const ads = new Set([
-  'doubleclick.net',
-  'googlesyndication.com',
-  'googleadservices.com',
-  'adservice.google.com',
-  'adnxs.com',
-  'adsrvr.org',
-  'adform.net',
-  'rubiconproject.com',
-  'amazon-adsystem.com',
-  'advertising.com',
-  'adroll.com',
-  'ads-twitter.com',
-  'bidswitch.net',
-  'pubmatic.com',
-  'openx.net',
-  'smartadserver.com',
-  'adfox.ru',
-  'ad.mail.ru',
-  'admanmedia.com',
-  'ads.yahoo.com',
-  'ads.linkedin.com',
-  'ads.reddit.com',
-  'an.yandex.ru',
-  'yandexadexchange.net',
-  'ads.youtube.com',
-  'servedbyadbutler.com',
-  'criteo.com',
-  'criteo.net',
-  'outbrain.com',
-  'taboola.com',
-  'moatads.com',
-  'teads.tv',
-  'casalemedia.com',
-  'yieldmo.com',
-  'mgid.com',
-  'contextweb.com',
-  'lijit.com',
-  'adsafeprotected.com',
-  'adzerk.net',
-  'adcolony.com',
-  '33across.com',
-  'trafficjunky.net',
-  'smaato.net',
-  'adtechus.com',
-  'inmobi.com',
-  'smartclip.net',
-  'spotxchange.com',
-])
-const trackers = new Set([
-  'google-analytics.com',
-  'analytics.google.com',
-  'googletagmanager.com',
-  'analytics.twitter.com',
-  'bat.bing.com',
-  'clarity.ms',
-  'mc.yandex.ru',
-  'mc.yandex.com',
-  'metrika.yandex.ru',
-  'top-fwz1.mail.ru',
-  'hotjar.com',
-  'hotjar.io',
-  'fullstory.com',
-  'segment.io',
-  'cdn.segment.com',
-  'mixpanel.com',
-  'api.amplitude.com',
-  'api2.amplitude.com',
-  'heap.io',
-  'heapanalytics.com',
-  'mouseflow.com',
-  'stats.g.doubleclick.net',
-  'matomo.cloud',
-  'statcounter.com',
-  'scorecardresearch.com',
-  'quantserve.com',
-  'demdex.net',
-  'omtrdc.net',
-  'chartbeat.com',
-  'chartbeat.net',
-  'pixel.wp.com',
-  'stats.wp.com',
-  'analytics.tiktok.com',
-  'snap.licdn.com',
-  'tr.snapchat.com',
-  'analytics.pinterest.com',
-  'cdn.mxpnl.com',
-  'newrelic.com',
-  'nr-data.net',
-])
-function matches(host: string, rules: Set<string>) {
-  let start = 0
-  while (start < host.length) {
-    if (rules.has(host.slice(start))) return true
-    const dot = host.indexOf('.', start)
-    if (dot === -1) return false
-    start = dot + 1
-  }
-  return false
-}
 function webOrigin(input: string) {
   const url = URL.parse(input)
   return url && /^https?:$/.test(url.protocol) ? url.origin : ''
-}
-function site(input: string) {
-  const url = URL.parse(input)
-  if (!url || !/^(https?|wss?):$/.test(url.protocol)) return ''
-  const host = url.hostname.replace(/\.$/, '')
-  return url.protocol.replace(/^ws/, 'http') + '//' + (getDomain(host, { allowPrivateDomains: true }) || host)
 }
 type Request = Electron.OnBeforeSendHeadersListenerDetails | Electron.OnHeadersReceivedListenerDetails
 function thirdParty(details: Request) {
@@ -156,32 +57,32 @@ function safeName(raw: string) {
   return name.slice(0, 150) + suffix.slice(0, 16)
 }
 
-type Transfer = { item: DownloadItem; row: Download; refresh: () => void; detach: () => void }
+type Transfer = {
+  item: DownloadItem
+  row: Download
+  ownerId?: number
+  refresh: () => void
+  detach: () => void
+}
 
 /** Install once per Chromium session, shared by every window in the same profile. */
 export class Protection {
   private readonly active = new Map<string, Transfer>()
-  private readonly prompts = new Set<string>()
+  private readonly prompts = new Map<string, number>()
+  private readonly mediaGrants = new Map<WebContents, () => void>()
   private disposed = false
   constructor(
     private readonly ses: Session,
     private readonly store: Store,
     private readonly changed: () => void,
+    private readonly downloadsChanged: () => void = changed,
   ) {
     const filter = { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }
     ses.webRequest.onBeforeRequest(filter, (details, respond) => {
       if (details.resourceType === 'mainFrame') return respond({})
       const { blockAds, blockTrackers } = store.settings()
       if (!blockAds && !blockTrackers) return respond({})
-      const uri = URL.parse(details.url)
-      if (!uri) return respond({})
-      const host = uri.hostname.replace(/\.$/, '')
-      const pixel =
-        (host === 'connect.facebook.net' && uri.pathname.endsWith('/fbevents.js')) ||
-        (host === 'www.facebook.com' && /^\/tr\/?$/.test(uri.pathname))
-      respond({
-        cancel: (blockAds && matches(host, ads)) || (blockTrackers && (matches(host, trackers) || pixel)),
-      })
+      respond({ cancel: blockRequest(details.url, blockAds, blockTrackers) })
     })
     ses.webRequest.onBeforeSendHeaders(filter, (details, respond) => {
       const headers = details.requestHeaders
@@ -205,17 +106,22 @@ export class Protection {
       const origin = webOrigin(requestingOrigin || details.requestingUrl || '')
       if (!origin || !Object.hasOwn(permissionNames, kind) || !wc || wc.isDestroyed()) return false
       if (origin !== webOrigin(wc.getURL()) && kind !== 'fullscreen') return false
-      return this.allowed(origin, kind) ?? false
+      const allowed = this.allowed(origin, kind) ?? false
+      if (allowed && kind === 'media') this.holdMedia(wc)
+      return allowed
     })
     ses.setPermissionRequestHandler((wc, kind, callback, details) => {
       const origin = webOrigin(details.requestingUrl)
       if (!origin || !Object.hasOwn(permissionNames, kind) || !wc || wc.isDestroyed()) return callback(false)
       if (origin !== webOrigin(wc.getURL()) && kind !== 'fullscreen') return callback(false)
       const choice = this.allowed(origin, kind)
-      if (choice !== undefined) return callback(choice)
+      if (choice !== undefined) {
+        if (choice && kind === 'media') this.holdMedia(wc)
+        return callback(choice)
+      }
       const key = origin + '|' + kind
       if (this.prompts.has(key) || this.disposed) return callback(false)
-      this.prompts.add(key)
+      this.prompts.set(key, wc.id)
       const options: Electron.MessageBoxOptions = {
         type: 'question',
         title: 'Vela',
@@ -233,6 +139,7 @@ export class Protection {
           if (this.disposed || wc.isDestroyed() || origin !== webOrigin(wc.getURL()) || response === 2)
             return false
           this.permission(origin, kind, response === 1)
+          if (response === 1 && kind === 'media') this.holdMedia(wc)
           return response === 1
         })
         .catch(() => false)
@@ -240,6 +147,25 @@ export class Protection {
         .finally(() => this.prompts.delete(key))
     })
     ses.on('will-download', this.start)
+  }
+  // Revoking a permission does not necessarily stop an existing call. Keep the
+  // document awake until a committed navigation, including after a settings reset.
+  private holdMedia(wc: WebContents) {
+    if (this.mediaGrants.has(wc)) return
+    const release = () => {
+      this.mediaGrants.delete(wc)
+      wc.off('did-navigate', release)
+      wc.off('destroyed', release)
+    }
+    this.mediaGrants.set(wc, release)
+    wc.once('did-navigate', release)
+    wc.once('destroyed', release)
+  }
+  canSleep(wc: WebContents): boolean {
+    if (this.disposed || wc.isDestroyed() || wc.session !== this.ses || this.mediaGrants.has(wc)) return false
+    for (const owner of this.prompts.values()) if (owner === wc.id) return false
+    for (const transfer of this.active.values()) if (transfer.ownerId === wc.id) return false
+    return this.store.decision(webOrigin(wc.getURL()), 'media') !== true
   }
   private allowed(origin: string, permission: string): boolean | undefined {
     const decision = this.store.decision(origin, permission)
@@ -259,7 +185,7 @@ export class Protection {
     this.store.setDecision(origin, permission, allow)
     this.changed()
   }
-  private start = (event: Electron.Event, item: DownloadItem) => {
+  private start = (event: Electron.Event, item: DownloadItem, wc?: WebContents) => {
     if (this.disposed) return event.preventDefault()
     const prefs = this.store.settings()
     const dir = prefs.downloadDir || app.getPath('downloads')
@@ -313,7 +239,7 @@ export class Protection {
       last = Date.now()
       try {
         this.store.recordDownload(row)
-        this.changed()
+        this.downloadsChanged()
       } catch (error) {
         console.error('Vela download state', error)
       }
@@ -330,7 +256,7 @@ export class Protection {
       item.off('updated', update)
       item.off('done', done)
     }
-    this.active.set(id, { item, row, refresh, detach })
+    this.active.set(id, { item, row, ownerId: wc?.id, refresh, detach })
     item.on('updated', update)
     item.once('done', done)
     refresh()
@@ -339,7 +265,7 @@ export class Protection {
     const live = this.active.get(id)
     if (action === 'remove' && !live) {
       this.store.removeDownload(id)
-      this.changed()
+      this.downloadsChanged()
       return
     }
     if (action === 'reveal') {
@@ -380,12 +306,17 @@ export class Protection {
       if (types.includes('cookies')) await this.ses.clearAuthCache()
       if (types.includes('cache')) await this.ses.clearHostResolverCache()
     } finally {
-      if (!this.disposed) this.changed()
+      if (!this.disposed) {
+        if (types.length === 1 && types[0] === 'downloads') this.downloadsChanged()
+        else this.changed()
+      }
     }
   }
   dispose() {
     if (this.disposed) return
     this.disposed = true
+    this.prompts.clear()
+    for (const release of this.mediaGrants.values()) release()
     this.ses.off('will-download', this.start)
     for (const { detach, item, row } of this.active.values()) {
       detach()

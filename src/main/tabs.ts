@@ -10,6 +10,7 @@ import type {
 } from 'electron'
 import { randomUUID } from 'node:crypto'
 import type { Tab, Settings, SavedWindow } from '../shared'
+import { sleepPlan } from './native'
 
 type Hooks = {
   changed: () => void
@@ -17,6 +18,7 @@ type Hooks = {
   closed: (tab: Tab) => void
   key: (input: Input) => boolean
   settings: () => Settings
+  canSleep?: (wc: WebContents) => boolean
   command: (name: string, arg?: any) => void
 }
 
@@ -35,8 +37,45 @@ const clean = (value: string) =>
     .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim()
     .slice(0, 256)
+    .toWellFormed()
 const clampZoom = (percent: number) => Math.max(25, Math.min(500, Math.round(percent) || 100))
 const separator: MenuItemConstructorOptions = { type: 'separator' }
+const sectionId = (value?: string) => {
+  const id = typeof value === 'string' ? value.replace(/^settings\//, '') : ''
+  return /^[a-z][a-z0-9-]{0,31}$/.test(id) ? id : undefined
+}
+
+// The only value returned from the isolated world is a boolean. No field contents,
+// form values or page scripts are exposed to the shell. Unknown frames veto sleep.
+const sleepWorld = 726
+const installGuard = `(() => {
+  if (Object.hasOwn(globalThis, '__velaIdle')) return
+  let edited = false
+  const mark = () => { edited = true }
+  const seen = new WeakSet()
+  const watch = doc => {
+    if (!doc || seen.has(doc)) return
+    seen.add(doc)
+    for (const event of ['input', 'change', 'beforeinput']) doc.addEventListener(event, mark, true)
+    doc.addEventListener('load', e => {
+      if (e.target instanceof HTMLIFrameElement) watch(e.target.contentDocument)
+    }, true)
+    for (const frame of doc.querySelectorAll('iframe,frame')) watch(frame.contentDocument)
+  }
+  watch(document)
+  const idle = doc => {
+    if (!doc || !seen.has(doc) || doc.pictureInPictureElement || doc.fullscreenElement) return false
+    if (doc.activeElement?.isContentEditable || doc.activeElement?.matches('input,textarea,select')) return false
+    for (const media of doc.querySelectorAll('audio,video')) {
+      if (!media.paused && !media.ended) return false
+    }
+    for (const frame of doc.querySelectorAll('iframe,frame')) {
+      if (!idle(frame.contentDocument)) return false
+    }
+    return true
+  }
+  Object.defineProperty(globalThis, '__velaIdle', {value: () => !edited && idle(document)})
+})()`
 
 // A tab can change owners without replacing its live WebContents. Event handlers
 // read the current owner at dispatch time, including pending download and popup actions.
@@ -52,20 +91,27 @@ class Page {
   private lastIcon = ''
   private request = 0
   private committed = false
-  private fromHome = false
+  // These entries exist only in the shell. Chromium only sees web URLs.
+  private previousShell?: 'home' | 'settings'
+  private previousSection?: string
+  private documentVersion = 0
+  private checking?: Promise<boolean>
   private trail?: { url: string; title: string }
 
   constructor(
     public owner: Tabs,
     url: string,
-    saved?: Tab,
+    saved?: Partial<Tab>,
   ) {
+    const internal = url === '' && saved?.internal === 'settings' ? 'settings' : undefined
     this.data = {
       id: saved?.id || randomUUID(),
       url,
+      internal,
+      section: internal ? sectionId(saved?.section) || 'appearance' : undefined,
       pinned: !!saved?.pinned,
       muted: !!saved?.muted,
-      title: url ? clean(saved?.title || '') || new URL(url).hostname : owner.homeTitle(),
+      title: url ? clean(saved?.title || '') || new URL(url).hostname : owner.shellTitle(internal),
       zoom: clampZoom(saved?.zoom || owner.hooks.settings().defaultZoom),
       sleeping: !!url && !!saved,
     }
@@ -78,16 +124,20 @@ class Page {
 
   private updateNavigation() {
     const h = this.wc?.navigationHistory
-    this.data.back = !!this.data.url && (!!h?.canGoBack() || this.fromHome)
+    this.data.back = !!this.data.url && (!!h?.canGoBack() || !!this.previousShell)
     this.data.forward = !!this.trail || !!h?.canGoForward()
   }
 
-  goHome() {
-    if (!this.data.url) return
-    this.trail = { url: this.data.url, title: this.data.title }
+  showShell(internal?: Tab['internal']) {
+    if (!this.data.url && this.data.internal === internal) return
+    this.trail = this.data.url ? { url: this.data.url, title: this.data.title } : undefined
+    this.previousShell = undefined
+    this.history = undefined
     this.release()
     Object.assign(this.data, {
-      title: this.owner.homeTitle(),
+      internal,
+      section: internal ? this.previousSection || 'appearance' : undefined,
+      title: this.owner.shellTitle(internal),
       url: '',
       icon: undefined,
       error: undefined,
@@ -101,7 +151,8 @@ class Page {
   back() {
     const history = this.wc?.navigationHistory
     if (history?.canGoBack()) history.goBack()
-    else if (this.fromHome) this.goHome()
+    else if (this.previousShell === 'settings') this.owner.returnToSettings(this)
+    else if (this.previousShell === 'home') this.showShell()
   }
 
   forward() {
@@ -111,7 +162,12 @@ class Page {
 
   load(url: string, resume = false) {
     if (!allowed(url)) return
-    if (!this.data.url) this.fromHome = true
+    if (!this.data.url) {
+      this.previousShell = this.data.internal || 'home'
+      this.previousSection = this.data.section
+    }
+    this.data.internal = undefined
+    this.data.section = undefined
     this.trail = undefined
     const previous = this.history
     this.history = undefined
@@ -143,27 +199,44 @@ class Page {
     if (this.data.url && !this.wc && !this.data.error) this.load(this.data.url, true)
   }
 
-  sleep() {
-    const wc = this.wc
-    if (
-      !wc ||
-      this.data.loading ||
-      this.data.error ||
-      this.edited ||
-      this.playing ||
-      wc.isCurrentlyAudible() ||
-      wc.isBeingCaptured() ||
-      wc.isDevToolsOpened()
-    )
-      return
+  async idleDocument(wc: WebContents) {
+    if (this.checking) return false
+    const version = this.documentVersion
+    let timeout: NodeJS.Timeout | undefined
+    const check = wc
+      .executeJavaScriptInIsolatedWorld(sleepWorld, [{ code: 'globalThis.__velaIdle?.() === true' }])
+      .then(
+        (result) => result === true,
+        () => false,
+      )
+    this.checking = check
+    void check.then(() => {
+      if (this.checking === check) this.checking = undefined
+    })
+    try {
+      const idle = await Promise.race([
+        check,
+        new Promise<boolean>((resolve) => {
+          timeout = setTimeout(() => resolve(false), 1000)
+        }),
+      ])
+      return idle && this.documentVersion === version && this.wc === wc
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
+  sleep(wc: WebContents) {
     const entries = wc.navigationHistory.getAllEntries()
     const index = wc.navigationHistory.getActiveIndex()
     // Keep Chromium navigation state (which may contain form values) only in memory.
-    if (index >= 0 && entries[index] && entries.every((e) => allowed(e.url)))
-      this.history = { entries, index }
+    if (index < 0 || !entries[index] || !entries.every((e) => allowed(e.url))) return false
+    this.history = { entries, index }
     this.data.sleeping = true
+    this.data.icon = undefined
     this.release()
     this.owner.pageChanged(this)
+    return true
   }
 
   private flushVisit() {
@@ -177,6 +250,7 @@ class Page {
     if (!v) return
     this.flushVisit()
     this.iconRequest?.abort()
+    this.checking = undefined
     this.lastIcon = ''
     this.committed = this.playing = this.edited = false
     this.data.audible = false
@@ -306,10 +380,17 @@ class Page {
     })
     wc.on('did-start-navigation', (e) => {
       if (!current() || !e.isMainFrame || e.isSameDocument) return
+      this.documentVersion++
       this.flushVisit()
       tab.loading = true
       tab.error = undefined
       this.owner.pageChanged(this)
+    })
+    wc.on('dom-ready', () => {
+      if (!current()) return
+      void wc.executeJavaScriptInIsolatedWorld(sleepWorld, [{ code: installGuard }]).catch(() => {
+        // An absent guard makes the subsequent eligibility check fail closed.
+      })
     })
     wc.on('did-navigate', (_e, url) => {
       if (!current() || !allowed(url)) return
@@ -327,6 +408,7 @@ class Page {
     })
     wc.on('did-navigate-in-page', (_e, url, main) => {
       if (!current() || !main || !allowed(url) || tab.error) return
+      this.documentVersion++
       const samePath = url.split('#')[0] === tab.url.split('#')[0]
       tab.url = url
       this.updateNavigation()
@@ -347,7 +429,8 @@ class Page {
         this.flushVisit()
       } else if (!this.committed && !tab.error && !wc.getURL()) {
         // A direct download or cancelled first request leaves an empty renderer.
-        this.goHome()
+        if (this.previousShell === 'settings') this.owner.returnToSettings(this, true)
+        else this.showShell()
         return
       }
       this.updateNavigation()
@@ -369,10 +452,10 @@ class Page {
       }
     })
     wc.on('media-started-playing', () => {
-      this.playing = true
+      if (current()) this.playing = true
     })
     wc.on('media-paused', () => {
-      this.playing = false
+      if (current()) this.playing = false
     })
     wc.on('render-process-gone', (_e, details) => {
       if (current()) this.fail(tab.url, 'ERR_RENDERER_' + details.reason.toUpperCase())
@@ -391,7 +474,12 @@ class Page {
       if (input.type === 'keyDown' && input.key === 'Escape' && this.owner.exitPageFullscreen()) {
         event.preventDefault()
       } else if (this.owner.hooks.key(input)) event.preventDefault()
-      else if (input.type === 'keyDown' && (!input.control || input.key.toLowerCase() === 'v'))
+      else if (
+        input.type === 'keyDown' &&
+        (input.control
+          ? ['x', 'v'].includes(input.key.toLowerCase())
+          : input.key.length === 1 || ['Backspace', 'Delete'].includes(input.key))
+      )
         this.edited = true
     })
     wc.on('zoom-changed', (_e, direction) => {
@@ -412,12 +500,14 @@ class Page {
 export class Tabs {
   private pages: Page[] = []
   private selected?: Page
+  private settingsReturnId?: string
   private companion?: Page
   private activeRight = false
   private bounds: Rectangle | null = null
   private full?: Page
   private pageFullscreenWindow = false
   private gone = false
+  private scanning?: Promise<number>
   private readonly sleeper: NodeJS.Timeout
   private readonly resize = () => this.paint()
 
@@ -428,22 +518,116 @@ export class Tabs {
   ) {
     win.on('resize', this.resize)
     this.sleeper = setInterval(() => {
-      const minutes = hooks.settings().sleepMinutes
-      if (!minutes || minutes < 0 || this.gone) return
-      const threshold = Date.now() - minutes * 60000
-      for (const p of this.pages) {
-        if (p !== this.selected && p !== this.companion && !p.data.pinned && p.lastActive < threshold)
-          p.sleep()
-      }
-    }, 30000)
+      void this.reclaim('auto').catch(() => {})
+    }, 5000)
     this.sleeper.unref()
+  }
+
+  private canReclaim(page: Page, wc: WebContents) {
+    if (
+      this.gone ||
+      this.win.isDestroyed() ||
+      page.owner !== this ||
+      page.wc !== wc ||
+      page === this.selected ||
+      page === this.companion ||
+      page === this.full ||
+      !page.data.url ||
+      page.data.pinned ||
+      page.data.sleeping ||
+      page.data.error ||
+      page.data.loading ||
+      page.edited ||
+      page.playing ||
+      page.data.audible
+    )
+      return false
+    return (
+      !wc.isCrashed() &&
+      !wc.isLoading() &&
+      !wc.isCurrentlyAudible() &&
+      !wc.isBeingCaptured() &&
+      !wc.isDevToolsOpened() &&
+      (!this.hooks.canSleep || this.hooks.canSleep(wc) === true)
+    )
+  }
+
+  private atLimit(minimum: number) {
+    if (!minimum) return false
+    let live = 0
+    for (const page of this.pages) if (page.data.url && page.wc && ++live > minimum) return false
+    return true
+  }
+
+  private async scan(mode: 'manual' | 'auto') {
+    let count = 0
+    const { sleepMinutes, maxLiveTabs } = this.hooks.settings()
+    const live = this.pages.filter((p) => p.wc && p.data.url)
+    if (!live.length) return 0
+    const { candidates, minimum, expired } = sleepPlan(
+      live.map((p) => ({ id: p.data.id, lastActive: p.lastActive })),
+      Date.now(),
+      sleepMinutes,
+      maxLiveTabs,
+      mode === 'manual',
+    )
+    if (!candidates.length) return 0
+    const byId = new Map(
+      live
+        .filter((p) => p !== this.selected && p !== this.companion)
+        .map((p) => [p.data.id, { page: p, wc: p.wc, lastActive: p.lastActive }]),
+    )
+    const stale = () => {
+      if (this.gone) return true
+      if (mode === 'manual') return false
+      const settings = this.hooks.settings()
+      return settings.sleepMinutes !== sleepMinutes || settings.maxLiveTabs !== maxLiveTabs
+    }
+    for (const [index, id] of candidates.entries()) {
+      if (stale() || (index >= expired && this.atLimit(minimum))) break
+      const item = byId.get(id)
+      if (!item) continue
+      const { page, wc, lastActive } = item
+      try {
+        if (
+          !wc ||
+          page.lastActive !== lastActive ||
+          !this.canReclaim(page, wc) ||
+          !(await page.idleDocument(wc))
+        )
+          continue
+        // Tab focus, ownership, navigation, downloads and settings can change during the IPC round trip.
+        if (stale() || (index >= expired && this.atLimit(minimum))) break
+        if (page.lastActive === lastActive && this.canReclaim(page, wc) && page.sleep(wc)) count++
+      } catch {
+        // A failed inspection must never discard a live document.
+      }
+    }
+    return count
+  }
+
+  async reclaim(mode: 'manual' | 'auto'): Promise<number> {
+    if (this.gone || (mode === 'auto' && (this.scanning || !(this.hooks.settings().sleepMinutes > 0))))
+      return 0
+    while (this.scanning) await this.scanning
+    if (this.gone) return 0
+    try {
+      this.scanning = this.scan(mode)
+      return await this.scanning
+    } finally {
+      this.scanning = undefined
+    }
   }
 
   english() {
     return this.hooks.settings().language.startsWith('en')
   }
-  homeTitle() {
+  shellTitle(internal?: Tab['internal']) {
+    if (internal === 'settings') return this.english() ? 'Settings' : 'Настройки'
     return this.english() ? 'New tab' : 'Новая вкладка'
+  }
+  private settingsPage() {
+    return this.pages.find((p) => p.data.internal === 'settings')
   }
   private lookup(id: string) {
     return this.pages.find((p) => p.data.id === id)
@@ -455,9 +639,17 @@ export class Tabs {
     for (const p of this.pages) p.release()
     this.pages = []
     this.selected = this.companion = undefined
+    this.settingsReturnId = undefined
     this.activeRight = false
     for (const tab of data?.tabs || []) {
       if (!tab || (tab.url !== '' && !allowed(tab.url))) continue
+      if (tab.url === '' && tab.internal === 'settings') {
+        const existing = this.settingsPage()
+        if (existing) {
+          if (tab.id === data?.active) this.selected = existing
+          continue
+        }
+      }
       const page = new Page(this, tab.url, tab)
       this.pages.push(page)
       if (tab.id === data?.active) this.selected = page
@@ -475,7 +667,10 @@ export class Tabs {
 
   snapshot(): SavedWindow {
     return {
-      tabs: this.pages.map((p) => ({ ...p.data, title: p.data.url ? p.data.title : this.homeTitle() })),
+      tabs: this.pages.map((p) => ({
+        ...p.data,
+        title: p.data.url ? p.data.title : this.shellTitle(p.data.internal),
+      })),
       active: this.selected?.data.id || '',
       split: this.companion?.data.id,
     }
@@ -522,7 +717,10 @@ export class Tabs {
   pageChanged(page: Page) {
     if (page.data.error || !page.data.url) {
       if (page === this.full) this.exitPageFullscreen()
-      if (page === this.selected || page === this.companion) this.companion = undefined
+      if (page === this.selected || page === this.companion) {
+        if (this.companion) this.companion.lastActive = Date.now()
+        this.companion = undefined
+      }
     }
     this.refresh()
   }
@@ -542,12 +740,37 @@ export class Tabs {
     }
   }
 
+  openSettings(section?: string) {
+    if (this.gone) return
+    let page = this.settingsPage()
+    if (!page) {
+      page = new Page(this, '', { internal: 'settings' })
+      this.pages.push(page)
+    }
+    page.data.section = sectionId(section) || page.data.section || 'appearance'
+    this.select(page.data.id)
+  }
+
+  returnToSettings(page: Page, cancelled = false) {
+    // A separate settings tab may have opened since navigation began.
+    const existing = this.settingsPage()
+    if (!existing) page.showShell('settings')
+    else {
+      const selected = this.selected === page
+      if (cancelled) {
+        page.release()
+        this.remove(page)
+      }
+      if (selected) this.select(existing.data.id)
+    }
+  }
+
   navigate(url: string) {
     if (url !== '' && !allowed(url)) return
     if (!this.selected) return this.open(url)
     this.exitPageFullscreen()
     if (url) this.selected.load(url)
-    else this.selected.goHome()
+    else this.selected.showShell()
     this.refresh()
   }
 
@@ -564,6 +787,7 @@ export class Tabs {
     if (!page || this.gone) return
     if (page !== this.selected) {
       this.exitPageFullscreen()
+      if (page.data.internal === 'settings') this.settingsReturnId = this.selected?.data.id
       if (this.selected) this.selected.lastActive = Date.now()
       if (this.companion) this.companion.lastActive = Date.now()
       if (this.companion === page) this.focused(page)
@@ -583,7 +807,11 @@ export class Tabs {
     this.pages.splice(index, 1)
     if (page === this.companion) this.companion = undefined
     if (page === this.selected) {
-      this.selected = this.companion || this.pages[index] || this.pages[index - 1]
+      const previous =
+        page.data.internal === 'settings' && this.settingsReturnId
+          ? this.lookup(this.settingsReturnId)
+          : undefined
+      this.selected = this.companion || previous || this.pages[index] || this.pages[index - 1]
       this.companion = undefined
       this.selected?.wake()
     }
@@ -594,7 +822,12 @@ export class Tabs {
   close(id: string) {
     const page = this.lookup(id)
     if (!page || this.gone) return
-    if (page.data.url) this.hooks.closed({ ...page.data, icon: undefined })
+    if (page.data.url || page.data.internal)
+      this.hooks.closed({
+        ...page.data,
+        title: page.data.url ? page.data.title : this.shellTitle(page.data.internal),
+        icon: undefined,
+      })
     if (page === this.full) this.exitPageFullscreen()
     page.release()
     this.remove(page)
@@ -638,6 +871,16 @@ export class Tabs {
       )
     const page = this.lookup(id)
     if (!page || this.gone || destination.gone || destination.win.isDestroyed()) return
+    if (page.data.internal === 'settings') {
+      const existing = destination.settingsPage()
+      if (existing) {
+        this.remove(page)
+        existing.data.section = page.data.section
+        destination.move(existing.data.id, index)
+        destination.select(existing.data.id)
+        return
+      }
+    }
     if (page === this.full) this.exitPageFullscreen()
     if (page.view) {
       page.view.setVisible(false)
@@ -653,6 +896,7 @@ export class Tabs {
   split(id?: string) {
     this.exitPageFullscreen()
     if (this.companion && (!id || id === this.companion.data.id)) {
+      this.companion.lastActive = Date.now()
       this.companion = undefined
       this.refresh()
       return
@@ -666,6 +910,7 @@ export class Tabs {
       other = new Page(this, page.data.url)
       this.pages.push(other)
     }
+    if (this.companion) this.companion.lastActive = Date.now()
     this.companion = other
     this.activeRight = false
     other.wake()
@@ -744,7 +989,7 @@ export class Tabs {
     const { url, muted, pinned } = p.data
     const menu: MenuItemConstructorOptions[] = [
       { label: en ? 'New tab' : 'Новая вкладка', click: () => this.open() },
-      { label: en ? 'Duplicate' : 'Дублировать', click: () => this.open(url) },
+      { label: en ? 'Duplicate' : 'Дублировать', enabled: !p.data.internal, click: () => this.open(url) },
       { label: pinned ? (en ? 'Unpin' : 'Открепить') : en ? 'Pin' : 'Закрепить', click: () => this.pin(id) },
       {
         label: muted ? (en ? 'Unmute tab' : 'Включить звук') : en ? 'Mute tab' : 'Выключить звук',

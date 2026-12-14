@@ -27,7 +27,7 @@ if (!process.versions.electron) {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
   }
 } else {
-  const { app, BrowserWindow, session } = require('electron')
+  const { app, BrowserWindow, dialog, session } = require('electron')
   const dir = process.argv[2]
   app.setPath('userData', dir)
   app.disableHardwareAcceleration()
@@ -44,7 +44,13 @@ if (!process.versions.electron) {
       store.set({ downloadDir: dir, askDownload: false })
       const ses = session.fromPartition('persist:protection-test')
       let changes = 0
-      const manager = new Protection(ses, store, () => changes++)
+      let downloadChanges = 0
+      const manager = new Protection(
+        ses,
+        store,
+        () => changes++,
+        () => downloadChanges++,
+      )
       const win = new BrowserWindow({
         show: false,
         webPreferences: { session: ses, sandbox: true, contextIsolation: true, nodeIntegration: false },
@@ -106,6 +112,38 @@ if (!process.versions.electron) {
       assert.throws(() => manager.permission('file:///tmp', 'media', true))
       assert.throws(() => manager.permission(url, 'openExternal', true))
       console.log('PASS persistent Chromium permissions, revocation and invalid inputs')
+      assert.equal(manager.canSleep(web), true)
+      // Exercise a real pending permission request without interacting with a native dialog.
+      const show = dialog.showMessageBox
+      let respond
+      dialog.showMessageBox = () =>
+        new Promise((resolve) => {
+          respond = resolve
+        })
+      try {
+        const pending = web.executeJavaScript('Notification.requestPermission()', true)
+        await wait(() => !!respond)
+        assert.equal(manager.canSleep(web), false)
+        respond({ response: 0 })
+        assert.equal(await pending, 'denied')
+        assert.equal(manager.canSleep(web), true)
+      } finally {
+        dialog.showMessageBox = show
+      }
+      // Query a stored grant only. No camera or microphone device is opened.
+      manager.permission(url, 'media', true)
+      assert.equal(manager.canSleep(web), false)
+      assert.equal(
+        await web.executeJavaScript('navigator.permissions.query({name:"camera"}).then(p=>p.state)'),
+        'granted',
+      )
+      manager.permission(url, 'media', false)
+      assert.equal(manager.canSleep(web), false)
+      await web.executeJavaScript('location.hash="same-document"')
+      assert.equal(manager.canSleep(web), false)
+      await web.loadURL(url + '/fresh')
+      assert.equal(manager.canSleep(web), true)
+      console.log('PASS tab sleep guards for pending requests and media grants until document replacement')
       const fetchMetric = (host) =>
         web.executeJavaScript(
           'fetch(' +
@@ -144,14 +182,18 @@ if (!process.versions.electron) {
       store.set({ blockCookies: true })
       console.log('PASS third-party Cookie and Set-Cookie filtering, first-party access and live toggles')
       const first = () => store.data().downloads[0]
+      const beforeDownload = changes
       fs.writeFileSync(path.join(dir, 'sample.txt'), 'original')
       web.downloadURL(url + '/file')
       await wait(() => first()?.received > 0)
+      assert.equal(manager.canSleep(web), false)
       const id = first().id
       manager.download(id, 'pause')
       await wait(() => first().state === 'paused')
+      assert.equal(manager.canSleep(web), false)
       manager.download(id, 'resume')
       await wait(() => first().state === 'completed')
+      assert.equal(manager.canSleep(web), true)
       assert.equal(first().received, chunk.length * 32)
       assert.equal(fs.readFileSync(path.join(dir, 'sample.txt'), 'utf8'), 'original')
       assert.equal(fs.statSync(path.join(dir, 'sample (1).txt')).size, chunk.length * 32)
@@ -159,11 +201,14 @@ if (!process.versions.electron) {
       await wait(() => first().id !== id)
       manager.download(first().id, 'cancel')
       await wait(() => first().state === 'cancelled')
+      assert.equal(manager.canSleep(web), true)
       manager.download(first().id, 'remove')
       assert.equal(first().id, id)
-      assert.ok(changes > 3)
+      assert.equal(changes, beforeDownload)
+      assert.ok(downloadChanges >= 7)
       console.log('PASS real Chromium downloads, collision handling, pause, resume, cancellation and removal')
       await manager.clear(['cookies', 'cache', 'permissions', 'downloads', 'history'])
+      assert.equal(changes, beforeDownload + 1)
       assert.equal((await ses.cookies.get({ url })).length, 0)
       assert.equal(await web.executeJavaScript('localStorage.getItem("test")'), null)
       assert.equal(store.data().downloads.length, 0)

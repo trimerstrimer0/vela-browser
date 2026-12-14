@@ -1,0 +1,78 @@
+.omnibox,
+.start-search {
+  position: relative;
+}
+.toolbar:has(.suggestions) {
+  position: relative;
+  z-index: 6;
+}
+.start-search:has(.suggestions) {
+  z-index: 3;
+}
+.suggestions {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: -1px;
+  right: -1px;
+  padding: 5px;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow:
+    0 12px 34px #0004,
+    0 2px 6px #0002;
+  overflow: auto;
+  z-index: 4;
+}
+.start-search .suggestions {
+  max-height: min(39cqh, 264px);
+}
+.suggestions [role='option'] {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 7px;
+  text-align: left;
+  color: var(--muted);
+}
+.suggestions [role='option']:hover {
+  background: var(--hover);
+}
+.suggestions [role='option'][aria-selected='true'] {
+  background: var(--tint);
+  color: color-mix(in srgb, var(--accent) 80%, var(--text));
+}
+.suggestions [role='option']:active {
+  transform: none;
+}
+.suggestions span {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+.suggestions b,
+.suggestions small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.suggestions b {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+.suggestions small,
+.suggestions em {
+  font-size: 11px;
+  font-style: normal;
+  color: var(--muted);
+}
+.suggestions em {
+  font-variant-numeric: tabular-nums;
+}

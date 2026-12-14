@@ -1,4 +1,18 @@
+export interface Suggestion {
+  title: string
+  url: string
+  count: number
+}
+export interface BrowserProfile {
+  id: string
+  browser: string
+  name: string
+  bookmarks: boolean
+  history: boolean
+}
 export interface Tab {
+  internal?: 'settings'
+  section?: string
   id: string
   url: string
   title: string
@@ -76,6 +90,8 @@ export const defaults = {
   showClosed: true,
   restore: true,
   sleepMinutes: 30,
+  maxLiveTabs: 5,
+  suggestions: 'popular' as 'popular' | 'recent' | 'off',
   defaultZoom: 100,
   language: 'ru',
   target: 'ru',

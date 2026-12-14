@@ -53,6 +53,7 @@ import { LibraryPanel } from './Library'
 import SiteIcon from './SiteIcon'
 import { Home, call, type Translate } from './Home'
 import { Editor, Palette, type Draft, type Command } from './Dialogs'
+import { useSuggestions } from './Suggestions'
 import './app.css'
 function Button({
   title,
@@ -146,7 +147,11 @@ function Tabstrip({ s, t, reset }: { s: State; t: Translate; reset: () => void }
               }
               key={tab.id}
               data-index={i}
-              title={tab.title + (tab.url ? '\n' + tab.url : '')}
+              title={
+                tab.title +
+                (tab.url ? '\n' + tab.url : '') +
+                (tab.sleeping ? t(' · Выгружена', ' · Sleeping') : '')
+              }
               role="tab"
               aria-selected={s.active === tab.id}
               tabIndex={0}
@@ -171,7 +176,9 @@ function Tabstrip({ s, t, reset }: { s: State; t: Translate; reset: () => void }
                 if (e.key === 'Enter' || e.key === ' ') call('select', tab.id)
               }}
             >
-              {tab.loading ? (
+              {tab.internal === 'settings' ? (
+                <Settings size={15} />
+              ) : tab.loading ? (
                 <LoaderCircle size={15} className="spin" />
               ) : tab.icon ? (
                 <img draggable={false} alt="" src={tab.icon} />
@@ -227,10 +234,9 @@ function Tabstrip({ s, t, reset }: { s: State; t: Translate; reset: () => void }
     </header>
   )
 }
-function Browser({ init }: { init: State }) {
-  const [raw, update] = useState(init),
-    [wallpaper, wall] = useState<string>(),
-    [page, go] = useState(''),
+function Browser({ raw }: { raw: State }) {
+  const [wallpaper, wall] = useState<string>(),
+    [page, setPage] = useState(''),
     [draft, editDraft] = useState<Draft>(),
     [palette, showPalette] = useState(false),
     [info, notify] = useState(''),
@@ -245,12 +251,21 @@ function Browser({ init }: { init: State }) {
     web = !!tab.url && !tab.error,
     secure = web && tab.url.startsWith('https:') && !tab.loading
   const t: Translate = (ru, en) => (p.language === 'en' ? en : ru)
-  const prefs = page.startsWith('settings/'),
-    library = !!page && !prefs
+  const prefs = tab.internal === 'settings',
+    displayUrl = prefs ? 'vela://settings/' + (tab.section || 'appearance') : tab.url,
+    library = !!page
+  const suggest = useSuggestions(s, t, navigate)
+  function go(name: string) {
+    if (name.startsWith('settings/')) {
+      reset()
+      setPage('')
+      void call('settings', name.slice(9))
+    } else setPage(name)
+  }
   const frame = useRef<HTMLDivElement>(null),
     input = useRef<HTMLInputElement>(null),
     finder = useRef<HTMLInputElement>(null)
-  const fullPage = prefs || !!article,
+  const fullPage = !!article,
     modal = !!draft || palette
   const existing = l.bookmarks.find((b) => b.url === tab.url)
   function edit(b?: Mark, where?: string) {
@@ -271,7 +286,7 @@ function Browser({ init }: { init: State }) {
   }
   function reset() {
     read(undefined)
-    if (prefs) go('')
+    suggest.dismiss()
     if (find) {
       showFind(false)
       call('stopFind')
@@ -289,6 +304,11 @@ function Browser({ init }: { init: State }) {
   }
   function act(name: string) {
     if (name === 'escape') {
+      if (
+        document.activeElement?.getAttribute('aria-expanded') === 'true' &&
+        document.activeElement.getAttribute('role') === 'combobox'
+      )
+        return
       if (modal) {
         showPalette(false)
         editDraft(undefined)
@@ -297,7 +317,7 @@ function Browser({ init }: { init: State }) {
         call('stopFind')
       } else if (article) read(undefined)
       else if (document.activeElement === input.current) {
-        setAddr(tab.url)
+        setAddr(displayUrl)
         input.current?.blur()
       } else go('')
       return
@@ -314,8 +334,9 @@ function Browser({ init }: { init: State }) {
     }
     if (modal) return
     if (name === 'palette') showPalette(true)
-    else if (name === 'bookmark') edit()
-    else if (name === 'findBar') {
+    else if (name === 'bookmark') {
+      if (!prefs) edit()
+    } else if (name === 'findBar') {
       if (web) {
         reset()
         showFind(true)
@@ -359,12 +380,10 @@ function Browser({ init }: { init: State }) {
   useEffect(() => {
     void call('wallpaper').then(wall)
     const off = window.vela.listen((key, v) => {
-      if (key === 'state') update((previous) => ({ ...previous, ...v }))
-      else if (key === 'action') handler.current(v)
+      if (key === 'action') handler.current(v)
       else if (key === 'wallpaper') wall(v)
       else if (key === 'error') notify(v)
     })
-    void call('init').then(update)
     return off
   }, [])
   useEffect(() => {
@@ -373,9 +392,8 @@ function Browser({ init }: { init: State }) {
     return () => clearTimeout(timer)
   }, [info])
   useLayoutEffect(() => {
-    setAddr(tab.url)
+    setAddr(displayUrl)
     read(undefined)
-    if (prefs) go('')
     showPalette(false)
     editDraft(undefined)
     showFind(false)
@@ -383,14 +401,16 @@ function Browser({ init }: { init: State }) {
     if (input.current === document.activeElement) input.current?.select()
   }, [s.active])
   useEffect(() => {
-    if (document.activeElement !== input.current) setAddr(tab.url)
+    if (document.activeElement !== input.current) setAddr(displayUrl)
     read(undefined)
-  }, [tab.url])
+  }, [displayUrl])
   useEffect(() => {
     document.documentElement.lang = p.language
     document.title =
-      (tab.url ? tab.title + ' — ' : '') + 'Vela' + (s.privateMode ? ' · ' + t('Инкогнито', 'Private') : '')
-  }, [tab.title, tab.url, s.privateMode, p.language])
+      (displayUrl ? tab.title + ' — ' : '') +
+      'Vela' +
+      (s.privateMode ? ' · ' + t('Инкогнито', 'Private') : '')
+  }, [tab.title, displayUrl, s.privateMode, p.language])
   useLayoutEffect(() => {
     const el = frame.current
     if (!el || modal || fullPage || !web) {
@@ -414,7 +434,7 @@ function Browser({ init }: { init: State }) {
       observer.disconnect()
       window.removeEventListener('resize', measure)
     }
-  }, [web, modal, fullPage, s.active, find, page, info, p.sidebar])
+  }, [web, modal, fullPage, s.active, find, page, info, p.sidebar, suggest.height])
   const commands: Command[] = [
     ['new', t('Новая вкладка', 'New tab'), 'Ctrl T'],
     ['newWindow', t('Новое окно', 'New window'), 'Ctrl N'],
@@ -424,7 +444,7 @@ function Browser({ init }: { init: State }) {
     ['downloads', t('Загрузки', 'Downloads'), 'Ctrl J'],
     ['notes', t('Заметки', 'Notes')],
     ['pin', tab.pinned ? t('Открепить вкладку', 'Unpin tab') : t('Закрепить вкладку', 'Pin tab')],
-    ['settings/appearance', t('Настройки', 'Settings'), 'Ctrl ,'],
+    ['settings/', t('Настройки', 'Settings'), 'Ctrl ,'],
     ['settings/extra', t('Расширения и AI', 'Extensions and AI')],
     ['fullscreen', t('Полный экран', 'Full screen'), 'F11'],
   ]
@@ -439,14 +459,16 @@ function Browser({ init }: { init: State }) {
     )
   if (l.closed.length) commands.push(['reopen', t('Восстановить вкладку', 'Reopen tab'), 'Ctrl Shift T'])
   if (p.aiEnabled) commands.push(['assistant', t('AI-помощник', 'AI assistant')])
-  s.tabs.forEach((b) => commands.push(['tab/' + b.id, b.title, t('Вкладка', 'Tab')]))
+  if (!s.privateMode)
+    commands.push(['settings/profiles', t('Импорт из другого браузера', 'Import from another browser')])
+  if (palette) s.tabs.forEach((b) => commands.push(['tab/' + b.id, b.title, t('Вкладка', 'Tab')]))
   const railItem = (name: string, icon: LucideIcon, tip: string) => (
     <Button title={tip} icon={icon} active={name === page} click={() => act(name)} />
   )
   const home = () => {
     reset()
     go('')
-    if (tab.url) call('home')
+    if (tab.url || prefs) call('home')
     else document.querySelector<HTMLInputElement>('.start-search input')?.focus()
   }
   const connection = secure
@@ -497,7 +519,17 @@ function Browser({ init }: { init: State }) {
           }}
         >
           <Button
-            icon={secure ? LockKeyhole : web && !tab.loading ? TriangleAlert : tab.url ? ShieldCheck : Search}
+            icon={
+              prefs
+                ? Settings
+                : secure
+                  ? LockKeyhole
+                  : web && !tab.loading
+                    ? TriangleAlert
+                    : tab.url
+                      ? ShieldCheck
+                      : Search
+            }
             extra={secure ? 'secure' : web && !tab.loading ? 'unsafe' : ''}
             title={connection}
             click={() => call('menu', 'security')}
@@ -511,9 +543,17 @@ function Browser({ init }: { init: State }) {
             placeholder={t('Поиск или адрес сайта', 'Search or enter address')}
             aria-label={t('Адресная строка', 'Address bar')}
             onFocus={(e) => e.target.select()}
-            onChange={(e) => setAddr(e.target.value)}
-            onBlur={() => setAddr(tab.url)}
+            {...suggest.inputProps}
+            onChange={(e) => {
+              setAddr(e.target.value)
+              suggest.change(e.target.value)
+            }}
+            onBlur={() => {
+              suggest.dismiss()
+              setAddr(displayUrl)
+            }}
           />
+          {suggest.list}
           {web && tab.zoom !== 100 && (
             <button
               type="button"
@@ -538,6 +578,7 @@ function Browser({ init }: { init: State }) {
             }
             extra={existing ? 'saved' : ''}
             icon={Star}
+            disabled={prefs}
             click={() => edit()}
           />
         </form>
@@ -571,6 +612,10 @@ function Browser({ init }: { init: State }) {
         />
         <Button title={t('Меню Vela', 'Vela menu')} icon={Menu} click={() => call('menu')} />
       </div>
+      {/* Native site views sit above the React shell. Reserve the menu's height while typing. */}
+      {web && !fullPage && suggest.height > 0 && (
+        <div aria-hidden style={{ height: suggest.height, flex: 'none', background: 'var(--bar)' }} />
+      )}
       {info && !draft && (
         <div className="feedback" role="status">
           <span>{info}</span>
@@ -584,7 +629,7 @@ function Browser({ init }: { init: State }) {
               <Button
                 title={t('Стартовая страница', 'Start page')}
                 icon={House}
-                active={!tab.url && !page}
+                active={!tab.url && !prefs && !page}
                 click={home}
               />
               {railItem('bookmarks', Bookmark, t('Закладки', 'Bookmarks'))}
@@ -637,88 +682,86 @@ function Browser({ init }: { init: State }) {
                 title={t('Настройки', 'Settings')}
                 icon={Settings}
                 active={prefs}
-                click={() => go(prefs ? '' : 'settings/appearance')}
+                click={() => go('settings/')}
               />
             </div>
           </nav>
         )}
         {prefs ? (
           <div className="settings-slot">
-            <Preferences state={s} section={page.split('/')[1]} t={t} go={go} call={call} />
+            <Preferences state={s} section={tab.section || 'appearance'} t={t} go={go} call={call} />
           </div>
         ) : (
-          <>
-            <main className="content">
-              {find && web && (
-                <form
-                  className="find"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    call('find', { text: term, forward: true, next: true })
+          <main className="content">
+            {find && web && (
+              <form
+                className="find"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  call('find', { text: term, forward: true, next: true })
+                }}
+              >
+                <Search size={15} />
+                <input
+                  ref={finder}
+                  value={term}
+                  placeholder={t('Найти на странице', 'Find in page')}
+                  onChange={(e) => {
+                    setTerm(e.target.value)
+                    call('find', { text: e.target.value, forward: true, next: false })
                   }}
-                >
-                  <Search size={15} />
-                  <input
-                    ref={finder}
-                    value={term}
-                    placeholder={t('Найти на странице', 'Find in page')}
-                    onChange={(e) => {
-                      setTerm(e.target.value)
-                      call('find', { text: e.target.value, forward: true, next: false })
-                    }}
-                  />
-                  <Button
-                    icon={ChevronUp}
-                    title={t('Предыдущее', 'Previous')}
-                    click={() => call('find', { text: term, forward: false, next: true })}
-                  />
-                  <Button
-                    icon={ChevronDown}
-                    title={t('Следующее', 'Next')}
-                    click={() => call('find', { text: term, forward: true, next: true })}
-                  />
-                  <Button icon={X} title={t('Закрыть', 'Close')} click={() => act('escape')} />
-                </form>
-              )}
-              {article ? (
-                <div className="reader">
-                  <article>
-                    <button className="neutral" onClick={() => read(undefined)}>
-                      <ArrowLeft size={16} />
-                      {t('К странице', 'Back to page')}
-                    </button>
-                    <h1>{article.title}</h1>
-                    <aside>{article.byline}</aside>
-                    <p>{article.text}</p>
-                  </article>
-                </div>
-              ) : !tab.url ? (
-                <Home key={tab.id} state={s} t={t} edit={edit} go={go} navigate={navigate} />
-              ) : tab.error ? (
-                <div className="page-error">
-                  <TriangleAlert size={32} />
-                  <h2>{t('Не удалось открыть сайт', 'Unable to open site')}</h2>
-                  <p>{tab.url}</p>
-                  <code>{tab.error}</code>
-                  <div>
-                    <button className="primary" onClick={() => call('reload')}>
-                      {t('Повторить', 'Try again')}
-                    </button>
-                    <button className="neutral" onClick={home}>
-                      {t('На стартовую', 'Start page')}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div ref={frame} className="site-frame" />
-              )}
-            </main>
-            {library && (
-              <aside className="library-slot">
-                <LibraryPanel state={s} page={page} go={go} call={call} t={t} edit={edit} />
-              </aside>
+                />
+                <Button
+                  icon={ChevronUp}
+                  title={t('Предыдущее', 'Previous')}
+                  click={() => call('find', { text: term, forward: false, next: true })}
+                />
+                <Button
+                  icon={ChevronDown}
+                  title={t('Следующее', 'Next')}
+                  click={() => call('find', { text: term, forward: true, next: true })}
+                />
+                <Button icon={X} title={t('Закрыть', 'Close')} click={() => act('escape')} />
+              </form>
             )}
-          </>
+            {article ? (
+              <div className="reader">
+                <article>
+                  <button className="neutral" onClick={() => read(undefined)}>
+                    <ArrowLeft size={16} />
+                    {t('К странице', 'Back to page')}
+                  </button>
+                  <h1>{article.title}</h1>
+                  <aside>{article.byline}</aside>
+                  <p>{article.text}</p>
+                </article>
+              </div>
+            ) : !tab.url ? (
+              <Home key={tab.id} state={s} t={t} edit={edit} go={go} navigate={navigate} />
+            ) : tab.error ? (
+              <div className="page-error">
+                <TriangleAlert size={32} />
+                <h2>{t('Не удалось открыть сайт', 'Unable to open site')}</h2>
+                <p>{tab.url}</p>
+                <code>{tab.error}</code>
+                <div>
+                  <button className="primary" onClick={() => call('reload')}>
+                    {t('Повторить', 'Try again')}
+                  </button>
+                  <button className="neutral" onClick={home}>
+                    {t('На стартовую', 'Start page')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div ref={frame} className="site-frame" />
+            )}
+          </main>
+        )}
+        {library && (
+          <aside className="library-slot">
+            <LibraryPanel state={s} page={page} go={go} call={call} t={t} edit={edit} />
+          </aside>
         )}
       </div>
       {draft && (
@@ -748,6 +791,21 @@ function Browser({ init }: { init: State }) {
   )
 }
 const root = createRoot(document.getElementById('root')!)
-call('init')
-  .then((state) => root.render(<Browser init={state} />))
-  .catch(() => root.render(<p>Не удалось загрузить профиль. Перезапустите Vela.</p>))
+function App() {
+  const [state, update] = useState<State>()
+  const [failed, fail] = useState(false)
+  useEffect(() => {
+    const off = window.vela.listen((key, value) => {
+      if (key === 'state') update((prev) => (prev ? { ...prev, ...value } : prev))
+      if (key === 'downloads')
+        update((prev) => (prev ? { ...prev, library: { ...prev.library, downloads: value } } : prev))
+    })
+    void call('init')
+      .then((value) => (value ? update(value) : fail(true)))
+      .catch(() => fail(true))
+    return off
+  }, [])
+  if (failed) return <p>Не удалось загрузить профиль. Перезапустите Vela.</p>
+  return state && <Browser raw={state} />
+}
+root.render(<App />)

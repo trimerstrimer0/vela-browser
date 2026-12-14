@@ -1,5 +1,5 @@
-// Run with node test/shell.cjs after building. Both Electron processes use
-// the same disposable profile and a loopback origin owned by this test.
+// Run with node test/shell.cjs after building. The first two Electron processes
+// share a disposable profile. Import tests have a separate, clean Vela profile.
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const http = require('node:http')
@@ -7,6 +7,45 @@ const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { once } = require('node:events')
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const firstVisit = Date.UTC(2026, 0, 15, 12)
+
+function createFixtures(local, origin) {
+  const { DatabaseSync } = require('node:sqlite')
+  const chrome = path.join(local, 'Google/Chrome/User Data/Default')
+  const yandex = path.join(local, 'Yandex/YandexBrowser/User Data/Profile 2')
+  for (const [folder, name, slug] of [
+    [chrome, 'Макеты', '/layout'],
+    [yandex, 'Палитра', '/palette'],
+  ]) {
+    fs.mkdirSync(folder, { recursive: true })
+    const link = { type: 'url', name, url: origin + slug }
+    const group = { type: 'folder', name: 'Проекты', children: [link] }
+    const bar = { type: 'folder', name: 'Панель', children: [group] }
+    fs.writeFileSync(path.join(folder, 'Bookmarks'), JSON.stringify({ roots: { bookmark_bar: bar } }))
+  }
+  // Yandex deliberately has bookmarks only. All links used for navigation are local.
+  const db = new DatabaseSync(path.join(chrome, 'History'))
+  try {
+    db.exec(
+      'CREATE TABLE urls(id INTEGER PRIMARY KEY,url TEXT,title TEXT); CREATE TABLE visits(url INTEGER,visit_time INTEGER)',
+    )
+    const page = db.prepare('INSERT INTO urls VALUES(?,?,?)')
+    const visit = db.prepare('INSERT INTO visits VALUES(?,?)')
+    const rows = [
+      [origin + '/journal', 'Студия · Журнал'],
+      [origin + '/library', 'Студия · Библиотека'],
+      ['https://www.figma.com/community', 'Дизайн-системы в Figma Community'],
+      ['https://ru.wikipedia.org/wiki/Design', 'Дизайн — Википедия'],
+      ['https://github.com/topics/design', 'Дизайн интерфейсов на GitHub'],
+    ]
+    for (const [id, [url, title]] of rows.entries()) {
+      page.run(id + 1, url, title)
+      visit.run(id + 1, BigInt(firstVisit + id * 60000) * 1000n + 11644473600000000n)
+    }
+  } finally {
+    db.close()
+  }
+}
 
 async function until(test, description, timeout = 12000) {
   const end = Date.now() + timeout
@@ -28,6 +67,8 @@ async function launch() {
       '/overview': 'Vela Test Article',
       '/second': 'Second article',
       '/private': 'Private article',
+      '/journal': 'Студия · Журнал',
+      '/library': 'Студия · Библиотека',
     }[req.url]
     if (!title) return res.writeHead(404).end()
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
@@ -43,6 +84,9 @@ async function launch() {
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     const origin = 'http://127.0.0.1:' + server.address().port
+    const local = path.join(dir, 'browser-fixtures')
+    createFixtures(local, origin)
+    fs.mkdirSync(path.join(dir, 'features'))
     // Keep Electron's reported app name and version consistent with a regular launch.
     const { name, productName, version } = require('../package.json')
     fs.writeFileSync(
@@ -50,11 +94,12 @@ async function launch() {
       JSON.stringify({ name, productName, version, main: 'entry.cjs' }),
     )
     fs.writeFileSync(path.join(dir, 'entry.cjs'), 'require(' + JSON.stringify(__filename) + ')')
-    for (const phase of ['initial', 'restored']) {
+    const phases = process.argv.includes('--features') ? ['features'] : ['initial', 'restored', 'features']
+    for (const phase of phases) {
       const child = spawn(require('electron'), [dir, dir, phase], {
         stdio: 'inherit',
         timeout: 65000,
-        env: { ...process.env, VELA_TEST_ORIGIN: origin },
+        env: { ...process.env, VELA_TEST_ORIGIN: origin, LOCALAPPDATA: local },
       })
       const [code, signal] = await once(child, 'close')
       assert.equal(code, 0, 'Electron failed during ' + phase + (signal ? ' (' + signal + ')' : ''))
@@ -63,7 +108,7 @@ async function launch() {
         'Electron exited before completing ' + phase,
       )
     }
-    console.log('Shell integration passed, including a second launch with saved data.')
+    console.log('Shell integration passed (' + phases.join(', ') + ').')
   } finally {
     server.close()
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
@@ -78,12 +123,14 @@ if (!process.versions.electron) {
 } else {
   const { app, BrowserWindow, screen } = require('electron')
   const [dir, phase] = process.argv.slice(2)
+  assert.equal(process.env.LOCALAPPDATA, path.join(dir, 'browser-fixtures'), 'Refusing to scan real profiles')
+  const data = phase === 'features' ? path.join(dir, 'features') : dir
   const origin = process.env.VELA_TEST_ORIGIN
   const article = origin + '/overview',
     second = origin + '/second',
     secret = origin + '/private'
-  app.setPath('userData', dir)
-  app.setPath('sessionData', dir)
+  app.setPath('userData', data)
+  app.setPath('sessionData', data)
   app.disableHardwareAcceleration()
   const uiErrors = []
   app.on('web-contents-created', (_, contents) => {
@@ -182,6 +229,229 @@ if (!process.versions.electron) {
     assert.ok(!image.isEmpty())
     fs.writeFileSync(path.join(folder, name + '.png'), image.toPNG())
   }
+  async function choose(w, selector, value) {
+    await rendered(w, selector)
+    await evaluate(
+      w,
+      '(() => { const el = document.querySelector(' +
+        JSON.stringify(selector) +
+        '); el.value=' +
+        JSON.stringify(value) +
+        '; el.dispatchEvent(new Event("change",{bubbles:true})) })()',
+    )
+  }
+  async function settingsTab(w, section, id) {
+    await rendered(w, '.settings-slot .vp-settings')
+    const current = await until(async () => {
+      const s = await state(w)
+      const settings = s.tabs.filter((tab) => tab.internal === 'settings')
+      return (
+        settings.length === 1 && settings[0].id === s.active && settings[0].section === section && settings[0]
+      )
+    }, 'one active settings tab for ' + section)
+    if (id) assert.equal(current.id, id, 'Reuse the existing settings tab')
+    assert.equal(await evaluate(w, 'document.querySelectorAll(".tab").length'), 2)
+    return current.id
+  }
+  async function closeSettings(w, id) {
+    await click(w, '.vp-close')
+    await absent(w, '.vp-settings')
+    const s = await state(w)
+    assert.equal(s.active, id, 'Close settings and return to the previous tab')
+    assert.equal(s.tabs.length, 1)
+    assert.ok(!s.tabs[0].internal)
+  }
+  async function importProfiles(w) {
+    const sources = 'select.vp-import-source'
+    const bookmarks = '.vp-import input[name="bookmarks"]'
+    const history = '.vp-import input[name="history"]'
+    const run = async (result) => {
+      await click(w, '.vp-import-run')
+      await until(
+        () =>
+          evaluate(
+            w,
+            'document.querySelector(".vp-import-result")?.textContent.includes(' +
+              JSON.stringify(result) +
+              ')',
+          ),
+        result,
+      )
+    }
+    await rendered(w, '.vp-import-scan')
+    await absent(w, sources)
+    await click(w, '.vp-import-scan')
+    await rendered(w, sources)
+    assert.deepEqual(
+      await evaluate(w, 'Array.from(document.querySelectorAll(".vp-import-source option"), el => el.value)'),
+      ['chrome:default', 'yandex:2'],
+    )
+    await rendered(w, bookmarks + ':checked:enabled')
+    await rendered(w, history + ':checked:enabled')
+    await evaluate(w, 'document.querySelector(".vp-import").scrollIntoView({block:"nearest"})')
+    await preview(w, 'import')
+    await click(w, history)
+    await click(w, bookmarks)
+    await rendered(w, '.vp-import-run:disabled')
+    await click(w, bookmarks)
+    await run('Добавлено закладок — 1, посещений — 0')
+    const library = (await state(w)).library
+    assert.equal(library.history.length, 0)
+    assert.ok(library.folders.includes('Панель / Проекты'))
+    assert.ok(library.bookmarks.some((b) => b.url === origin + '/layout' && b.folder === 'Панель / Проекты'))
+    await click(w, history)
+    await click(w, bookmarks)
+    await run('Добавлено закладок — 0, посещений — 5')
+    await click(w, bookmarks)
+    await run('Новых записей нет')
+    const rows = await request(w, 'history', 'Студия')
+    assert.deepEqual(
+      rows.map((row) => [row.url, row.time]),
+      [
+        [origin + '/library', firstVisit + 60000],
+        [origin + '/journal', firstVisit],
+      ],
+    )
+    await choose(w, sources, 'yandex:2')
+    await rendered(w, history + ':disabled:not(:checked)')
+    await rendered(w, bookmarks + ':enabled:checked')
+    await run('Добавлено закладок — 1, посещений — 0')
+    const after = (await state(w)).library
+    assert.equal(after.history.length, 5)
+    assert.ok(after.bookmarks.some((b) => b.url === origin + '/palette' && b.title === 'Палитра'))
+    console.log(
+      'Chrome and Yandex fixture import, folder paths, type selection, visit times and duplicates passed.',
+    )
+  }
+  function key(w, keyCode, modifiers = []) {
+    w.focus()
+    w.webContents.focus()
+    for (const type of ['keyDown', 'keyUp']) w.webContents.sendInputEvent({ type, keyCode, modifiers })
+  }
+  async function suggestionNavigation(w) {
+    const home = '.start-search input',
+      bar = '.omnibox input'
+    const option = '.suggestions [role=option]'
+    const journal = origin + '/journal',
+      library = origin + '/library'
+    const byUrl = (url) => option + '[title="' + url + '"]'
+    w.focus()
+    w.webContents.focus()
+    await input(w, home, 'дизайн')
+    await rendered(w, '.start-search ' + option + ':nth-child(3)')
+    key(w, 'Down')
+    await rendered(w, option + '[aria-selected=true]')
+    await preview(w, 'suggestions')
+    assert.equal(
+      await evaluate(w, 'document.querySelector(".start-search input").ariaExpanded'),
+      'true',
+      'Suggestions must remain open while the query has focus',
+    )
+    key(w, 'Escape')
+    await absent(w, '.suggestions')
+    await input(w, home, 'Студия')
+    await rendered(w, '.start-search ' + byUrl(journal))
+    const point = await evaluate(
+      w,
+      '(() => { const el=document.querySelector(' +
+        JSON.stringify(byUrl(journal)) +
+        ');' +
+        'const b=el.getBoundingClientRect(), x=Math.floor(b.left+b.width/2), y=Math.floor(b.top+b.height/2);' +
+        'return el.contains(document.elementFromPoint(x,y)) ? {x,y} : null })()',
+    )
+    assert.ok(point, 'Home suggestions must be clickable')
+    for (const type of ['mouseDown', 'mouseUp'])
+      w.webContents.sendInputEvent({ type, button: 'left', ...point, clickCount: 1 })
+    const view = await visiblePage(w, journal)
+    await absent(w, '.suggestions')
+    w.webContents.focus()
+    await input(w, bar, 'Студия')
+    await rendered(w, '.omnibox ' + byUrl(library))
+    await until(async () => {
+      const bottom = await evaluate(
+        w,
+        'document.querySelector(".omnibox .suggestions").getBoundingClientRect().bottom',
+      )
+      return !view.getVisible() || view.getBounds().y >= bottom - 1
+    }, 'suggestions visible above the native Chromium surface')
+    key(w, 'Down')
+    await rendered(w, option + ':first-child[aria-selected=true]')
+    key(w, 'Up')
+    await rendered(w, option + ':last-child[aria-selected=true]')
+    if (
+      !(await evaluate(
+        w,
+        'document.querySelector(' + JSON.stringify(byUrl(library)) + ').ariaSelected === "true"',
+      ))
+    )
+      key(w, 'Down')
+    await rendered(w, byUrl(library) + '[aria-selected=true]')
+    key(w, 'Enter')
+    await absent(w, '.suggestions')
+    const active = await visiblePage(w, library)
+    console.log('Home and omnibox suggestions, mouse navigation, Escape, arrow keys and Enter passed.')
+    return active
+  }
+  async function features(w) {
+    const { width, height } = screen.getDisplayMatching(w.getBounds()).workAreaSize
+    w.setContentSize(Math.min(1392, width), Math.min(900, height))
+    w.center()
+    await rendered(w, '.home-page')
+    const start = await state(w)
+    assert.equal(start.tabs.length, 1)
+    assert.equal(start.library.history.length, 0)
+    await click(w, '.rail button[title="Настройки"]')
+    const id = await settingsTab(w, 'appearance')
+    await click(w, '.vp-settings nav button[title="Профили"]')
+    await settingsTab(w, 'profiles', id)
+    await importProfiles(w)
+    // Return to another tab, then open settings again through the home shortcut.
+    await click(w, '.tab', 0)
+    await rendered(w, '.home-page')
+    await click(w, '.customize')
+    await settingsTab(w, 'home', id)
+    await closeSettings(w, start.active)
+    await rendered(w, '.home-page')
+    const active = await suggestionNavigation(w)
+    const previous = (await state(w)).active
+    await click(w, '.rail button[title="Настройки"]')
+    await rendered(w, '.vp-settings')
+    await click(w, '.vp-settings nav button[title="Поисковая система"]')
+    const settings = await settingsTab(w, 'search')
+    await choose(w, '.vp-content select:has(option[value="popular"])', 'recent')
+    await until(async () => (await state(w)).settings.suggestions === 'recent', 'recent suggestions')
+    assert.equal((await request(w, 'suggest', 'Студия'))[0].url, origin + '/library')
+    await choose(w, '.vp-content select:has(option[value="popular"])', 'off')
+    await until(async () => (await state(w)).settings.suggestions === 'off', 'disable suggestions')
+    assert.deepEqual(await request(w, 'suggest', 'Студия'), [])
+    await click(w, '.vp-settings nav button[title="Вкладки"]')
+    await settingsTab(w, 'tabs', settings)
+    await rendered(w, '.vp-reclaim:enabled')
+    const oldPage = active.webContents
+    await click(w, '.vp-reclaim')
+    await until(
+      async () => (await state(w)).tabs.find((tab) => tab.id === previous)?.sleeping && oldPage.isDestroyed(),
+      'manual memory release and destruction of the background renderer',
+    )
+    await rendered(w, '.tab.asleep')
+    await preview(w, 'memory')
+    await closeSettings(w, previous)
+    const reloaded = await visiblePage(w, origin + '/library')
+    assert.notEqual(reloaded.webContents, oldPage)
+    assert.equal((await state(w)).tabs[0].sleeping, false)
+    await request(w, 'back')
+    await visiblePage(w, origin + '/journal')
+    w.webContents.focus()
+    for (const inputSelector of ['.omnibox input', '.start-search input']) {
+      if (inputSelector === '.start-search input') await click(w, '.new-tab')
+      await input(w, inputSelector, 'Студия')
+      await delay(300)
+      assert.equal(await evaluate(w, 'document.querySelector(".suggestions")'), null)
+    }
+    console.log(
+      'Single settings tab, return to previous tab, sleeping and waking with history, suggestions off passed.',
+    )
+  }
   async function initial(w) {
     const { width, height } = screen.getDisplayMatching(w.getBounds()).workAreaSize
     w.setContentSize(Math.min(1392, width), Math.min(900, height))
@@ -204,7 +474,7 @@ if (!process.versions.electron) {
     assert.equal(original.settings.theme, 'dark')
     await preview(w, 'home')
     const { dialog } = require('electron')
-    const choose = dialog.showOpenDialog
+    const originalOpenDialog = dialog.showOpenDialog
     try {
       dialog.showOpenDialog = async () => ({
         canceled: false,
@@ -220,7 +490,7 @@ if (!process.versions.electron) {
         'custom background',
       )
     } finally {
-      dialog.showOpenDialog = choose
+      dialog.showOpenDialog = originalOpenDialog
     }
     const hide = {
       showFavorites: false,
@@ -258,7 +528,10 @@ if (!process.versions.electron) {
     await click(w, '.vp-close')
     await rendered(w, '.home-page')
     w.setContentSize(...previousSize)
-    await until(async () => (await evaluate(w, 'innerWidth')) === previousSize[0], 'normal size')
+    await until(
+      async () => (await evaluate(w, 'innerWidth')) === w.getContentSize()[0] && w.getContentSize()[0] > 760,
+      'normal size',
+    )
     console.log('Compact home and settings layout passed at 760 x 510.')
     await click(w, '.rail button[title="Настройки"]')
     await rendered(w, '.settings-slot .vp-settings')
@@ -279,10 +552,7 @@ if (!process.versions.electron) {
         label,
       )
       if (i === 1) {
-        await evaluate(
-          w,
-          '(() => { const el = document.querySelector(".vp-content select"); el.value="DuckDuckGo"; el.dispatchEvent(new Event("change",{bubbles:true})) })()',
-        )
+        await choose(w, '.vp-content select:has(option[value="DuckDuckGo"])', 'DuckDuckGo')
         await until(async () => (await state(w)).settings.engine === 'DuckDuckGo', 'search engine change')
       }
     }
@@ -395,6 +665,8 @@ if (!process.versions.electron) {
     const other = await ready(w)
     assert.equal((await state(other)).privateMode, true)
     await rendered(other, '.shell.private .private-hint')
+    assert.deepEqual(await request(other, 'suggest', 'github'), [])
+    assert.deepEqual(await request(other, 'browserProfiles'), [])
     const privateView = await submit(other, secret)
     assert.notEqual(view.webContents.session, privateView.webContents.session)
     assert.equal(privateView.webContents.session.isPersistent(), false)
@@ -432,7 +704,12 @@ if (!process.versions.electron) {
       items.find((item) => item.label === 'Включить звук').click()
       assert.ok(!view.webContents.isAudioMuted())
       items = []
+      w.focus()
       view.webContents.focus()
+      await until(() => view.webContents.isFocused(), 'webpage keyboard and pointer focus')
+      await view.webContents.executeJavaScript(
+        'new Promise(resolve => requestAnimationFrame(() => resolve(true)))',
+      )
       for (const type of ['mouseDown', 'mouseUp'])
         view.webContents.sendInputEvent({ type, button: 'right', x: 120, y: 120, clickCount: 1 })
       await until(() => items.some((item) => item.label === 'В закладки'), 'webpage context menu')
@@ -608,26 +885,21 @@ if (!process.versions.electron) {
     console.log('Independent regular profiles and selective data clearing on exit passed.')
   }
   async function shortcuts(w, saved) {
-    const key = (keyCode, modifiers = []) => {
-      w.focus()
-      w.webContents.focus()
-      for (const type of ['keyDown', 'keyUp']) w.webContents.sendInputEvent({ type, keyCode, modifiers })
-    }
-    key('F11')
+    key(w, 'F11')
     await until(() => w.isFullScreen(), 'F11 fullscreen entry')
     await until(
       async () => (await evaluate(w, 'window.innerWidth')) === w.getContentSize()[0],
       'fullscreen viewport resize',
     )
     await visiblePage(w, article)
-    key('F11')
+    key(w, 'F11')
     await until(() => !w.isFullScreen(), 'F11 fullscreen exit')
     await until(
       async () => (await evaluate(w, 'window.innerWidth')) === w.getContentSize()[0],
       'restored viewport resize',
     )
     await visiblePage(w, article)
-    key('T', ['control'])
+    key(w, 'T', ['control'])
     await until(async () => (await state(w)).tabs.length === saved.tabs.length + 1, 'Ctrl+T new tab')
     await rendered(w, '.home-page')
     await request(w, 'close')
@@ -641,7 +913,7 @@ if (!process.versions.electron) {
     .whenReady()
     .then(async () => {
       const w = await ready()
-      await (phase === 'initial' ? initial(w) : restored(w))
+      await { initial, restored, features }[phase](w)
       assert.deepEqual(uiErrors, [], 'Unexpected shell errors')
       fs.writeFileSync(path.join(dir, phase + '.passed'), 'ok')
       app.quit()

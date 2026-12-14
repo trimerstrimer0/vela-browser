@@ -1,0 +1,23 @@
+.vp-settings .vp-import .vp-import-source {
+  width: 100%;
+  max-width: 100%;
+  min-height: 35px;
+}
+.vp-settings .vp-import-types {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+}
+.vp-settings .vp-import .vp-check[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: default;
+}
+.vp-settings .vp-import .vp-import-run {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.vp-settings .vp-import .vp-import-result {
+  min-height: 0;
+  padding-block: 11px;
+}

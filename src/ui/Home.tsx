@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react'
 import { ArrowRight, ChevronDown, Plus, SlidersHorizontal, EyeOff, History, TrendingUp } from 'lucide-react'
 import { engines, type Bookmark, type State } from '../shared'
+import { useSuggestions } from './Suggestions'
+import { Settings } from 'lucide-react'
 import SiteIcon from './SiteIcon'
 export type Translate = (ru: string, en: string) => string
 export const call = window.vela.request
@@ -18,6 +20,7 @@ export function Home({
   navigate: (v: string) => void
 }) {
   const { settings: p, library: l } = state
+  const suggest = useSuggestions(state, t, navigate)
   const [date, set] = useState(() => new Date())
   useEffect(() => {
     if (!p.showClock && !p.showDate) return
@@ -66,6 +69,7 @@ export function Home({
               className="start-search"
               onSubmit={(e) => {
                 e.preventDefault()
+                suggest.dismiss()
                 navigate(String(new FormData(e.currentTarget).get('q')))
               }}
             >
@@ -81,11 +85,14 @@ export function Home({
               </button>
               <input
                 name="q"
+                {...suggest.inputProps}
+                onChange={(e) => suggest.change(e.currentTarget.value)}
                 spellCheck={false}
                 autoComplete="off"
                 aria-label={t('Поиск', 'Search')}
                 placeholder={t('Найти в интернете или ввести адрес', 'Search the web or enter an address')}
               />
+              {suggest.list}
               <button className="submit" title={t('Перейти', 'Go')}>
                 <ArrowRight size={20} />
               </button>
@@ -145,7 +152,11 @@ export function Home({
                   </h3>
                   {l.closed.slice(0, 3).map((b) => (
                     <button key={b.id} title={b.url} onClick={() => call('reopen', b.id)}>
-                      <SiteIcon url={b.url} size={16} />
+                      {b.internal === 'settings' ? (
+                        <Settings size={16} />
+                      ) : (
+                        <SiteIcon url={b.url} size={16} />
+                      )}
                       <span>{b.title || b.url}</span>
                     </button>
                   ))}

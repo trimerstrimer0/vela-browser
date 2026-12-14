@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { browserProfiles, suggestions } from './native'
 import { Store } from './store'
 import { Tabs } from './tabs'
 import { Protection } from './protection'
@@ -122,7 +123,12 @@ class Space {
     }
     this.ses = session.fromPartition(priv ? 'private-' + randomUUID() : 'persist:vela-' + profile.id)
     this.ses.setUserAgent(this.ses.getUserAgent().replace(/ (?:Vela|Electron|vela)\/[^ ]+/gi, ''))
-    this.protection = new Protection(this.ses, this.store, () => this.changed())
+    this.protection = new Protection(
+      this.ses,
+      this.store,
+      () => this.changed(),
+      () => this.downloadsChanged(),
+    )
     this.extras = new Extras(this.dir, this.ses, priv)
     this.ready = this.extras.init()
     if (!priv && existsSync(join(this.dir, 'background.jpg')))
@@ -132,6 +138,13 @@ class Space {
   private cached?: State['library']
   get library() {
     return (this.cached ??= this.store.data())
+  }
+  importing?: Promise<unknown>
+  downloadsChanged() {
+    if (!this.cached) return this.changed()
+    const downloads = this.store.downloads()
+    this.cached.downloads = downloads
+    for (const w of this.members) w.send('downloads', downloads)
   }
   changed() {
     this.cached = undefined
@@ -143,8 +156,10 @@ class Space {
       const prefs = this.store.settings()
       const data = Array.from(this.members, (w) => w.tabs.snapshot()).map((w) => ({
         ...w,
-        tabs: w.tabs.map(({ id, url, title, pinned, muted, zoom }) => ({
+        tabs: w.tabs.map(({ id, url, title, pinned, muted, zoom, internal, section }) => ({
           id,
+          internal,
+          section,
           url,
           title,
           pinned,
@@ -165,6 +180,7 @@ class Space {
     this.released = true
     clearTimeout(this.timer)
     try {
+      await this.importing?.catch(() => {})
       if (this.priv || this.store.settings().clearOnExit)
         await this.protection.clear(['history', 'downloads', 'cache', 'cookies', 'permissions'])
     } finally {
@@ -259,6 +275,7 @@ class Shell {
       },
       key: (i) => this.shortcut(i),
       settings: () => space.store.settings(),
+      canSleep: (wc) => space.protection.canSleep(wc),
       command: (name, arg) => this.action(name, arg),
     })
     this.tabs.restore(saved)
@@ -339,7 +356,7 @@ class Shell {
         'focusAddress',
         'palette',
         'findBar',
-        'settings/appearance',
+        'settings/',
         'bookmarks',
         'history',
         'downloads',
@@ -390,7 +407,7 @@ class Shell {
               Tab: 'next',
               PageDown: 'next',
               PageUp: 'prev',
-              Comma: 'settings/appearance',
+              Comma: 'settings/',
               [this.space.store.settings().commandKey]: 'palette',
             } as Record<string, string>
           )[code] || ''
@@ -482,7 +499,7 @@ class Shell {
                 'Reopen closed tab',
                 'reopen',
                 'Ctrl+Shift+T',
-                !!s.store.data().closed.length,
+                !!s.library.closed.length,
               ),
               sep,
               item('Быстрые команды', 'Commands', 'palette', 'Ctrl+' + p.commandKey),
@@ -513,12 +530,35 @@ class Shell {
               item('Полный экран', 'Full screen', 'fullscreen', 'F11'),
               sep,
               item('Расширения и AI', 'Extensions and AI', 'settings/extra'),
-              item('Настройки', 'Settings', 'settings/appearance', 'Ctrl+,'),
+              item('Настройки', 'Settings', 'settings/', 'Ctrl+,'),
               item('Выйти из Vela', 'Quit Vela', 'quit'),
             ]
     Menu.buildFromTemplate(list).popup({ window: w })
   }
   async run(name: string, a?: any): Promise<any> {
+    if (
+      this.space.importing &&
+      [
+        'set',
+        'permission',
+        'reopen',
+        'forget',
+        'bookmark',
+        'removeBookmark',
+        'addFolder',
+        'removeFolder',
+        'import',
+        'note',
+        'removeNote',
+        'folder',
+        'pickWallpaper',
+        'clear',
+        'download',
+      ].includes(name)
+    ) {
+      await this.space.importing.catch(() => {})
+      if (this.space.released || this.win.isDestroyed()) return
+    }
     const t = this.tabs,
       win = this.win,
       s = this.space,
@@ -627,13 +667,26 @@ class Shell {
           a ? resolveInput(string(a), p) : undefined,
         )
         break
-      case 'navigate':
-        t.navigate(resolveInput(string(a), p))
+      case 'settings':
+        t.openSettings(a ? string(a, 32) : undefined)
         break
+      case 'reclaim':
+        return t.reclaim('manual')
+      case 'suggest': {
+        if (s.priv || p.suggestions === 'off' || typeof a !== 'string' || !a.trim() || a.length > 256)
+          return []
+        return suggestions(s.dir, a, p.suggestions === 'popular').catch(() => [])
+      }
       case 'search':
       case 'open':
-        t.open(resolveInput(string(a), p, name === 'search'))
+      case 'navigate': {
+        const value = string(a)
+        const internal = /^vela:\/\/settings(?:\/([a-z][a-z0-9-]{0,31}))?\/?$/i.exec(value.trim())
+        if (internal && name !== 'search') t.openSettings(internal[1]?.toLowerCase())
+        else if (name === 'navigate') t.navigate(resolveInput(value, p))
+        else t.open(resolveInput(value, p, name === 'search'))
         break
+      }
       case 'new':
         t.open()
         this.signal('focusAddress')
@@ -644,8 +697,10 @@ class Shell {
       case 'reopen': {
         const tab = db.takeClosed(a)
         if (tab) {
-          t.open(tab.url)
-          if (tab.pinned) t.pin(current().active)
+          if (!tab.url && tab.internal === 'settings') t.openSettings(tab.section)
+          else t.open(tab.url)
+          if (tab.pinned && !current().tabs.find((b) => b.id === current().active)?.pinned)
+            t.pin(current().active)
           lib()
         }
         break
@@ -675,7 +730,7 @@ class Shell {
         t.stopFind()
         break
       case 'history':
-        return db.data(string(a, 1024)).history
+        return db.history(string(a, 1024))
       case 'forget':
         db.forget(a)
         lib()
@@ -696,7 +751,23 @@ class Shell {
         db.removeFolder(string(a, 240))
         lib()
         break
+      case 'browserProfiles':
+        if (s.priv) return []
+        return browserProfiles()
+      case 'importBrowser': {
+        if (s.priv || s.released) throw new Error('Откройте обычный профиль для импорта.')
+        if (s.importing) throw new Error('Дождитесь завершения импорта.')
+        const job = db.importBrowser(string(a.profile, 64), a.bookmarks === true, a.history === true)
+        s.importing = job
+        try {
+          return await job
+        } finally {
+          s.importing = undefined
+          if (!s.released) lib()
+        }
+      }
       case 'import': {
+        if (s.priv) return
         const r = await dialog.showOpenDialog(win, {
           properties: ['openFile'],
           filters: [{ name: 'HTML', extensions: ['html', 'htm'] }],
@@ -731,7 +802,7 @@ class Shell {
         s.protection.permission(a.origin, a.permission, a.allow)
         break
       case 'clear':
-        if (Array.isArray(a)) await s.protection.clear(a)
+        if (!s.released && Array.isArray(a)) await s.protection.clear(a)
         break
       case 'set': {
         const patch: Partial<Settings> = {}
@@ -743,14 +814,15 @@ class Shell {
           )
             continue
           if (typeof v === 'string' && v.length > 16000) throw new Error('Слишком длинное значение.')
+          if (k === 'suggestions' && !['popular', 'recent', 'off'].includes(String(v))) continue
           if (k === 'engine' && !Object.hasOwn(engines, v as string)) continue
           if (k === 'accent' && !/^#[a-f\d]{6}$/i.test(String(v))) continue
           if (typeof v === 'number' && (!Number.isSafeInteger(v) || v < 0 || v > 1440)) continue
           Object.assign(patch, { [k]: v })
         }
         db.set(patch)
-        s.persist()
-        lib()
+        if ('restore' in patch || 'clearOnExit' in patch) s.persist()
+        for (const w of s.members) w.refresh()
         break
       }
       case 'folder': {
