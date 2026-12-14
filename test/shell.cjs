@@ -341,6 +341,7 @@ if (!process.versions.electron) {
     await rendered(w, '.start-search ' + option + ':nth-child(3)')
     key(w, 'Down')
     await rendered(w, option + '[aria-selected=true]')
+    await rendered(w, '.suggest-icon svg')
     await preview(w, 'suggestions')
     assert.equal(
       await evaluate(w, 'document.querySelector(".start-search input").ariaExpanded'),
@@ -393,8 +394,7 @@ if (!process.versions.electron) {
     return active
   }
   async function checkVault(w, id) {
-    const master = 'Fixture only 42!',
-      login = 'demo@example.test',
+    const login = 'demo@example.test',
       password = 'Demo!? 1234'
     const field = (name) => '.va-vault input[name="' + name + '"]'
     const openVault = async () => {
@@ -410,13 +410,9 @@ if (!process.versions.electron) {
     }
     assert.deepEqual(await request(w, 'vault', { op: 'status' }), { error: 'locked' })
     await openVault()
-    // Fill and submit in one renderer task. A real blur between IPC calls clears both fields.
-    await evaluate(
-      w,
-      '(() => { const form = document.querySelector(".va-auth").form; form.elements.master.value = form.elements.repeat.value = ' +
-        JSON.stringify(master) +
-        '; form.requestSubmit() })()',
-    )
+    await absent(w, field('master'))
+    await rendered(w, '.va-protection')
+    await click(w, '.va-auth')
     await rendered(w, '.va-add')
     await click(w, '.va-add')
     await input(w, field('site'), 'https://example.test/path')
@@ -429,8 +425,7 @@ if (!process.versions.electron) {
     assert.equal(meta.items[0].site, 'https://example.test')
     assert.equal(meta.items[0].login, login)
     assert.ok(!JSON.stringify(meta).includes(password))
-    for (const secret of [master, login, password])
-      assert.ok(!JSON.stringify(await state(w)).includes(secret))
+    for (const secret of [login, password]) assert.ok(!JSON.stringify(await state(w)).includes(secret))
     await preview(w, 'vault')
     await click(w, '.va-reveal')
     await rendered(w, '.va-secret input')
@@ -446,10 +441,7 @@ if (!process.versions.electron) {
     w.focus()
     w.webContents.focus()
     await until(() => w.isFocused(), 'foreground after returning to settings')
-    await input(w, field('master'), master + 'x')
-    await click(w, '.va-auth')
-    await rendered(w, '.va-error')
-    await input(w, field('master'), master)
+    await absent(w, field('master'))
     await click(w, '.va-auth')
     await rendered(w, '.va-edit')
     await click(w, '.va-edit')
@@ -493,7 +485,7 @@ if (!process.versions.electron) {
       ses.protocol.unhandle('https')
     }
     console.log('Account links and external fallback with isolated local responses passed.')
-    console.log('Password vault creation, reveal, tab lock, reauthentication, edit and delete passed.')
+    console.log('Windows vault creation, reveal, tab lock, passwordless reopening, edit and delete passed.')
   }
   async function features(w) {
     const { width, height } = screen.getDisplayMatching(w.getBounds()).workAreaSize
@@ -610,6 +602,101 @@ if (!process.versions.electron) {
     }
     console.log(
       'Single settings tab, return to previous tab, sleeping and waking with history, suggestions off passed.',
+    )
+    await desktopControls(w)
+  }
+  async function desktopControls(w) {
+    const { dialog } = require('electron')
+    key(w, 'A', ['control', 'shift'])
+    await input(w, '.palette input', '/journal')
+    key(w, 'Enter')
+    const v = await visiblePage(w, origin + '/journal')
+    w.focus()
+    v.webContents.focus()
+    for (const type of ['keyDown', 'keyUp'])
+      v.webContents.sendInputEvent({ type, keyCode: 'L', modifiers: ['control'] })
+    await rendered(w, '.omnibox input:focus')
+    await until(
+      () =>
+        evaluate(
+          w,
+          'document.querySelector(".omnibox input").selectionEnd === document.querySelector(".omnibox input").value.length',
+        ),
+      'selected address from site',
+    )
+    key(w, 'Escape')
+    await until(() => v.webContents.isFocused(), 'focus returned from address field')
+    key(w, 'F', ['control'])
+    await rendered(w, '.find input:focus')
+    key(w, 'Escape')
+    await until(() => v.webContents.isFocused(), 'focus returned from page search')
+    key(w, 'A', ['control', 'shift'])
+    await rendered(w, '.palette input:focus')
+    key(w, 'Escape')
+    await until(() => v.webContents.isFocused(), 'focus returned from tab search')
+    key(w, 'F6')
+    await rendered(w, '.omnibox input:focus')
+    const savedDialog = dialog.showMessageBox,
+      savedPicker = dialog.showOpenDialog
+    try {
+      dialog.showMessageBox = async () => ({ response: 1 })
+      await request(w, 'enableCompatibility', origin)
+      await rendered(w, '.protect.compatible')
+      assert.equal((await state(w)).settings.compatibilitySites, origin)
+      await request(w, 'clear', ['permissions'])
+      assert.equal((await state(w)).settings.compatibilitySites, '')
+      await absent(w, '.protect.compatible')
+      let picked = false
+      dialog.showOpenDialog = async () => {
+        picked = true
+        return { canceled: true, filePaths: [] }
+      }
+      key(w, 'O', ['control'])
+      await until(() => picked, 'keyboard file picker')
+    } finally {
+      dialog.showMessageBox = savedDialog
+      dialog.showOpenDialog = savedPicker
+    }
+    const file = path.join(dir, 'document.txt')
+    fs.writeFileSync(file, 'Local file via address bar')
+    const before = new Set(BrowserWindow.getAllWindows())
+    assert.equal(await request(w, 'navigate', require('node:url').pathToFileURL(file).href), true)
+    const viewer = BrowserWindow.getAllWindows().find((win) => !before.has(win))
+    assert.ok(viewer)
+    viewer.close()
+    await until(() => viewer.isDestroyed(), 'local viewer closed')
+    key(w, 'Delete', ['control', 'shift'])
+    await rendered(w, '.vp-settings')
+    key(w, 'F', ['control'])
+    await rendered(w, '.vp-search input:focus')
+    await input(w, '.vp-search input', 'RAM')
+    await rendered(w, '.vp-result')
+    await click(w, '.vp-result')
+    await rendered(w, '.vp-presets button')
+    await click(w, '.vp-presets button')
+    await until(async () => (await state(w)).settings.maxLiveTabs === 3, 'RAM preset')
+    await click(w, '.vp-settings nav button[title="Внешний вид"]')
+    await rendered(w, '[aria-label="Меньше анимаций"]')
+    await click(w, '[aria-label="Меньше анимаций"]')
+    await rendered(w, '.shell.still')
+    await click(w, '[aria-label="Панель избранного"]')
+    await rendered(w, '.shell.still .favorite-bar')
+    await request(w, 'set', { closeOnDoubleClick: true })
+    await request(w, 'close')
+    await absent(w, '.vp-settings')
+    await Promise.all(Array.from({ length: 23 }, () => request(w, 'new')))
+    const count = (await state(w)).tabs.length
+    await until(() => evaluate(w, 'document.querySelectorAll(".tab").length === ' + count), 'dense tab strip')
+    const width = await evaluate(w, 'document.querySelector(".tab.active").getBoundingClientRect().width')
+    assert.ok(width > 31 && width < 80, 'compact tabs ' + width)
+    await preview(w, 'tabs')
+    await evaluate(
+      w,
+      'document.querySelector(".tab.active").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))',
+    )
+    await until(async () => (await state(w)).tabs.length === count - 1, 'double-click close')
+    console.log(
+      'Tab search, site keyboard focus, compatibility reset, local file, settings search, RAM preset, reduced motion, favorites bar and compact tabs passed.',
     )
   }
   async function initial(w) {

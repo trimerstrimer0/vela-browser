@@ -1,4 +1,5 @@
 import {
+  memo,
   useState,
   useEffect,
   useLayoutEffect,
@@ -33,6 +34,8 @@ import {
   EyeOff,
   LockKeyhole,
   ShieldCheck,
+  ShieldAlert,
+  ListFilter,
   Search,
   TriangleAlert,
   BookOpen,
@@ -86,159 +89,203 @@ function Button({
     </button>
   )
 }
-function Tabstrip({ s, t, reset }: { s: State; t: Translate; reset: () => void }) {
-  const ref = useRef<HTMLDivElement>(null),
-    [drop, hint] = useState(-1)
-  useEffect(() => {
-    ref.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [s.active, s.tabs.length])
-  const mime = 'application/x-vela-tab'
-  function dragIndex(e: DragEvent) {
-    const el = (e.target as HTMLElement).closest<HTMLElement>('.tab')
-    if (!el) return s.tabs.length
-    const box = el.getBoundingClientRect()
-    return Number(el.dataset.index) + (e.clientX > box.x + box.width / 2 ? 1 : 0)
-  }
-  return (
-    <header className="titlebar">
-      <div className="logo">
-        <img src="vela.svg" alt="Vela" draggable={false} />
-      </div>
-      <div
-        className="tabzone"
-        onDragOver={(e) => {
-          if (e.dataTransfer.types.includes(mime)) {
-            e.preventDefault()
-            e.dataTransfer.dropEffect = 'move'
-            hint(dragIndex(e))
-          }
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node)) hint(-1)
-        }}
-        onDrop={(e) => {
-          e.preventDefault()
-          hint(-1)
-          try {
-            const { id, windowId } = JSON.parse(e.dataTransfer.getData(mime))
-            let index = dragIndex(e)
-            const old = s.tabs.findIndex((tab) => tab.id === id)
-            if (windowId === s.windowId && old >= 0 && old < index) index--
-            void call('transfer', { id, windowId, index })
-          } catch {}
-        }}
-      >
+const Tabstrip = memo(
+  function Tabstrip({
+    s,
+    t,
+    reset,
+    search,
+  }: {
+    s: State
+    t: Translate
+    reset: () => void
+    search: () => void
+  }) {
+    const ref = useRef<HTMLDivElement>(null),
+      [drop, hint] = useState(-1)
+    useEffect(() => {
+      ref.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }, [s.active, s.tabs.length])
+    const mime = 'application/x-vela-tab'
+    function dragIndex(e: DragEvent) {
+      const el = (e.target as HTMLElement).closest<HTMLElement>('.tab')
+      if (!el) return s.tabs.length
+      const box = el.getBoundingClientRect()
+      return Number(el.dataset.index) + (e.clientX > box.x + box.width / 2 ? 1 : 0)
+    }
+    return (
+      <header className="titlebar">
+        <div className="logo">
+          <img src="vela.svg" alt="Vela" draggable={false} />
+        </div>
         <div
-          className="tabstrip"
-          ref={ref}
-          onWheel={(e) => {
-            e.currentTarget.scrollLeft += e.deltaY
+          className="tabzone"
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes(mime)) {
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'move'
+              hint(dragIndex(e))
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) hint(-1)
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            hint(-1)
+            try {
+              const { id, windowId } = JSON.parse(e.dataTransfer.getData(mime))
+              let index = dragIndex(e)
+              const old = s.tabs.findIndex((tab) => tab.id === id)
+              if (windowId === s.windowId && old >= 0 && old < index) index--
+              void call('transfer', { id, windowId, index })
+            } catch {}
           }}
         >
-          {s.tabs.map((tab, i) => (
-            <div
-              className={
-                'tab' +
-                (s.active === tab.id ? ' active' : '') +
-                (tab.pinned ? ' pinned' : '') +
-                (s.split === tab.id ? ' partner' : '') +
-                (drop === i ? ' marker' : '') +
-                (tab.sleeping ? ' asleep' : '')
-              }
-              key={tab.id}
-              data-index={i}
-              title={
-                tab.title +
-                (tab.url ? '\n' + tab.url : '') +
-                (tab.sleeping ? t(' · Выгружена', ' · Sleeping') : '')
-              }
-              role="tab"
-              aria-selected={s.active === tab.id}
-              tabIndex={0}
-              draggable
-              onDragStart={(e) => {
-                e.dataTransfer.setData(mime, JSON.stringify({ id: tab.id, windowId: s.windowId }))
-                e.dataTransfer.effectAllowed = 'move'
-              }}
-              onDragEnd={() => hint(-1)}
-              onContextMenu={(e) => {
-                e.preventDefault()
-                call('tabMenu', tab.id)
-              }}
-              onAuxClick={(e) => {
-                if (e.button === 1) call('close', tab.id)
-              }}
-              onClick={() => {
-                reset()
-                call('select', tab.id)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') call('select', tab.id)
-              }}
-            >
-              {tab.internal === 'settings' ? (
-                <Settings size={15} />
-              ) : tab.loading ? (
-                <LoaderCircle size={15} className="spin" />
-              ) : tab.icon ? (
-                <img draggable={false} alt="" src={tab.icon} />
-              ) : tab.url ? (
-                <SiteIcon url={tab.url} size={15} />
-              ) : (
-                <Globe2 size={15} />
-              )}
-              {tab.pinned ? (
-                <Pin size={11} />
-              ) : (
-                <>
-                  <span>{tab.title}</span>
-                  {tab.muted ? <VolumeX size={13} /> : tab.audible ? <Volume2 size={13} /> : null}
-                  <button
-                    type="button"
-                    aria-label={t('Закрыть вкладку', 'Close tab')}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      call('close', tab.id)
-                    }}
-                  >
-                    <X size={14} />
-                  </button>
-                </>
-              )}
-            </div>
-          ))}
+          <div
+            className="tabstrip"
+            role="tablist"
+            aria-label={t('Открытые вкладки', 'Open tabs')}
+            ref={ref}
+            onWheel={(e) => {
+              e.currentTarget.scrollLeft += e.deltaY
+            }}
+          >
+            {s.tabs.map((tab, i) => (
+              <div
+                className={
+                  'tab' +
+                  (s.active === tab.id ? ' active' : '') +
+                  (tab.pinned ? ' pinned' : '') +
+                  (s.split === tab.id ? ' partner' : '') +
+                  (drop === i ? ' marker' : '') +
+                  (tab.sleeping ? ' asleep' : '')
+                }
+                key={tab.id}
+                data-index={i}
+                title={
+                  tab.title +
+                  (tab.url ? '\n' + tab.url : '') +
+                  (tab.sleeping ? t(' · Выгружена', ' · Sleeping') : '')
+                }
+                role="tab"
+                aria-selected={s.active === tab.id}
+                tabIndex={s.active === tab.id ? 0 : -1}
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.setData(mime, JSON.stringify({ id: tab.id, windowId: s.windowId }))
+                  e.dataTransfer.effectAllowed = 'move'
+                }}
+                onDragEnd={() => hint(-1)}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  call('tabMenu', tab.id)
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) call('close', tab.id)
+                }}
+                onClick={() => {
+                  reset()
+                  call('select', tab.id)
+                }}
+                onDoubleClick={(e) => {
+                  if (
+                    s.settings.closeOnDoubleClick &&
+                    !tab.pinned &&
+                    !(e.target as HTMLElement).closest('button')
+                  )
+                    call('close', tab.id)
+                }}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget || e.altKey || e.ctrlKey || e.metaKey) return
+                  const next = (
+                    { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: s.tabs.length - 1 } as Record<
+                      string,
+                      number
+                    >
+                  )[e.key]
+                  if (typeof next === 'number') {
+                    e.preventDefault()
+                    const n = (next + s.tabs.length) % s.tabs.length
+                    ref.current?.querySelector<HTMLElement>('[data-index="' + n + '"]')?.focus()
+                  } else if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    reset()
+                    call('select', tab.id)
+                  } else if (e.key === 'Delete' && !tab.pinned) call('close', tab.id)
+                }}
+              >
+                {tab.internal === 'settings' ? (
+                  <Settings size={15} />
+                ) : tab.loading ? (
+                  <LoaderCircle size={15} className="spin" />
+                ) : tab.icon ? (
+                  <img draggable={false} alt="" src={tab.icon} />
+                ) : tab.url ? (
+                  <SiteIcon url={tab.url} size={15} />
+                ) : (
+                  <Globe2 size={15} />
+                )}
+                {tab.pinned ? (
+                  <Pin size={11} />
+                ) : (
+                  <>
+                    <span>{tab.title}</span>
+                    {tab.muted ? <VolumeX size={13} /> : tab.audible ? <Volume2 size={13} /> : null}
+                    <button
+                      type="button"
+                      aria-label={t('Закрыть вкладку', 'Close tab')}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        call('close', tab.id)
+                      }}
+                    >
+                      <X size={14} />
+                    </button>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+          <Button
+            title={t('Новая вкладка', 'New tab') + ' · Ctrl+T'}
+            icon={Plus}
+            extra={'new-tab' + (drop === s.tabs.length ? ' marker' : '')}
+            click={() => call('new')}
+          />
         </div>
+        <div className="handle" />
         <Button
-          title={t('Новая вкладка', 'New tab') + ' · Ctrl+T'}
-          icon={Plus}
-          extra={'new-tab' + (drop === s.tabs.length ? ' marker' : '')}
-          click={() => call('new')}
+          title={t('Поиск по вкладкам', 'Search tabs') + ' · Ctrl+Shift+A'}
+          icon={ListFilter}
+          click={search}
+          extra="search-tabs"
         />
-      </div>
-      <div className="handle" />
-      {s.privateMode && (
-        <div className="private-badge">
-          <EyeOff size={15} />
-          {t('Инкогнито', 'Private')}
+        {s.privateMode && (
+          <div className="private-badge">
+            <EyeOff size={15} />
+            {t('Инкогнито', 'Private')}
+          </div>
+        )}
+        <div className="win-buttons">
+          <Button title={t('Свернуть', 'Minimize')} icon={Minus} click={() => call('minimize')} />
+          <Button
+            title={t('Размер окна', 'Window size')}
+            icon={s.fullscreen ? Maximize : s.maximized ? Copy : Square}
+            click={() => call(s.fullscreen ? 'fullscreen' : 'maximize')}
+          />
+          <Button title={t('Закрыть окно', 'Close window')} icon={X} click={() => call('closeWindow')} />
         </div>
-      )}
-      <div className="win-buttons">
-        <Button title={t('Свернуть', 'Minimize')} icon={Minus} click={() => call('minimize')} />
-        <Button
-          title={t('Размер окна', 'Window size')}
-          icon={s.fullscreen ? Maximize : s.maximized ? Copy : Square}
-          click={() => call(s.fullscreen ? 'fullscreen' : 'maximize')}
-        />
-        <Button title={t('Закрыть окно', 'Close window')} icon={X} click={() => call('closeWindow')} />
-      </div>
-    </header>
-  )
-}
+      </header>
+    )
+  },
+  (prev, next) => prev.s === next.s,
+)
 function Browser({ raw }: { raw: State }) {
   const [wallpaper, wall] = useState<string>(),
     [page, setPage] = useState(''),
     [draft, editDraft] = useState<Draft>(),
-    [palette, showPalette] = useState(false),
+    [palette, showPalette] = useState<false | 'commands' | 'tabs'>(false),
     [info, notify] = useState(''),
     [article, read] = useState<{ text: string; title: string; byline: string }>(),
     [addr, setAddr] = useState(''),
@@ -249,6 +296,8 @@ function Browser({ raw }: { raw: State }) {
     l = s.library,
     tab = s.tabs.find((tab) => tab.id === s.active)!,
     web = !!tab.url && !tab.error,
+    regular = /^https?:\/\//.test(tab.url),
+    compatible = regular && p.compatibilitySites.split('\n').includes(new URL(tab.url).origin),
     secure = web && tab.url.startsWith('https:') && !tab.loading
   const t: Translate = (ru, en) => (p.language === 'en' ? en : ru)
   const prefs = tab.internal === 'settings',
@@ -266,7 +315,7 @@ function Browser({ raw }: { raw: State }) {
     input = useRef<HTMLInputElement>(null),
     finder = useRef<HTMLInputElement>(null)
   const fullPage = !!article,
-    modal = !!draft || palette
+    modal = !!draft || !!palette
   const existing = l.bookmarks.find((b) => b.url === tab.url)
   function edit(b?: Mark, where?: string) {
     notify('')
@@ -302,6 +351,10 @@ function Browser({ raw }: { raw: State }) {
     read(undefined)
     go(page === name ? '' : name)
   }
+  const [focusRequest, requestFocus] = useState(0)
+  function restorePageFocus() {
+    if (web) requestFocus((n) => n + 1)
+  }
   function act(name: string) {
     if (name === 'escape') {
       if (
@@ -309,6 +362,7 @@ function Browser({ raw }: { raw: State }) {
         document.activeElement.getAttribute('role') === 'combobox'
       )
         return
+      if (modal || find || article || document.activeElement === input.current || page) restorePageFocus()
       if (modal) {
         showPalette(false)
         editDraft(undefined)
@@ -326,10 +380,18 @@ function Browser({ raw }: { raw: State }) {
       showPalette(false)
       editDraft(undefined)
       reset()
-      requestAnimationFrame(() => {
-        input.current?.focus()
+      const focus = () => {
+        input.current?.focus({ preventScroll: true })
         input.current?.select()
-      })
+      }
+      if (modal) requestAnimationFrame(focus)
+      else focus()
+      return
+    }
+    if (name === 'tabSearch' || name === 'palette') {
+      if (draft) return
+      suggest.dismiss()
+      showPalette(name === 'tabSearch' ? 'tabs' : 'commands')
       return
     }
     if (modal) return
@@ -337,11 +399,14 @@ function Browser({ raw }: { raw: State }) {
       if (name === 'back') reset()
       return
     }
-    if (name === 'palette') showPalette(true)
-    else if (name === 'bookmark') {
-      if (!prefs) edit()
+    if (name === 'bookmark') {
+      if (!prefs && (!tab.url || regular)) edit()
     } else if (name === 'findBar') {
-      if (web) {
+      if (prefs) {
+        const search = document.querySelector<HTMLInputElement>('.vp-search input')
+        search?.focus()
+        search?.select()
+      } else if (web) {
         reset()
         showFind(true)
         requestAnimationFrame(() => {
@@ -381,6 +446,8 @@ function Browser({ raw }: { raw: State }) {
   }
   const handler = useRef(act)
   handler.current = act
+  const resetRef = useRef(reset)
+  resetRef.current = reset
   useEffect(() => {
     void call('wallpaper').then(wall)
     const off = window.vela.listen((key, v) => {
@@ -438,9 +505,24 @@ function Browser({ raw }: { raw: State }) {
       observer.disconnect()
       window.removeEventListener('resize', measure)
     }
-  }, [web, modal, fullPage, s.active, find, page, info, p.sidebar, suggest.height])
+  }, [web, modal, fullPage, s.active, find, page, info, p.sidebar, suggest.height, p.showBookmarksBar])
+  // React may defer closing an overlay until after the next animation frame.
+  // Send focus only after the native page has been made visible again.
+  useLayoutEffect(() => {
+    if (
+      focusRequest &&
+      web &&
+      !modal &&
+      !fullPage &&
+      !find &&
+      !document.activeElement?.matches('input:focus, textarea:focus, [contenteditable=true]:focus')
+    )
+      void call('focusPage')
+  }, [focusRequest])
   const commands: Command[] = [
     ['new', t('Новая вкладка', 'New tab'), 'Ctrl T'],
+    ['openFile', t('Открыть файл…', 'Open file…'), 'Ctrl O'],
+    ['tabSearch', t('Поиск по вкладкам', 'Search tabs'), 'Ctrl Shift A'],
     ['newWindow', t('Новое окно', 'New window'), 'Ctrl N'],
     ['private', t('Окно инкогнито', 'Private window'), 'Ctrl Shift P'],
     ['bookmarks', t('Закладки', 'Bookmarks'), 'Ctrl Shift B'],
@@ -452,7 +534,7 @@ function Browser({ raw }: { raw: State }) {
     ['settings/extra', t('Расширения и AI', 'Extensions and AI')],
     ['fullscreen', t('Полный экран', 'Full screen'), 'F11'],
   ]
-  if (web)
+  if (web && regular)
     commands.unshift(
       ['bookmark', t('Сохранить закладку', 'Bookmark page'), 'Ctrl D'],
       ['reader', t('Режим чтения', 'Reader mode'), 'Ctrl Shift R'],
@@ -466,7 +548,20 @@ function Browser({ raw }: { raw: State }) {
   if (!s.privateMode) commands.push(['settings/passwords', t('Пароли и аккаунты', 'Passwords & accounts')])
   if (!s.privateMode)
     commands.push(['settings/profiles', t('Импорт из другого браузера', 'Import from another browser')])
-  if (palette) s.tabs.forEach((b) => commands.push(['tab/' + b.id, b.title, t('Вкладка', 'Tab')]))
+  if (palette === 'tabs') commands.length = 0
+  if (palette)
+    s.tabs.forEach((b) =>
+      commands.push([
+        'tab/' + b.id,
+        b.title,
+        b.id === s.active
+          ? t('Активна', 'Active')
+          : b.sleeping
+            ? t('Выгружена', 'Sleeping')
+            : t('Вкладка', 'Tab'),
+        b,
+      ]),
+    )
   const railItem = (name: string, icon: LucideIcon, tip: string) => (
     <Button title={tip} icon={icon} active={name === page} click={() => act(name)} />
   )
@@ -483,10 +578,10 @@ function Browser({ raw }: { raw: State }) {
       : t('Приватность и защита', 'Privacy and protection')
   return (
     <div
-      className={'shell ' + p.theme + (s.privateMode ? ' private' : '')}
+      className={'shell ' + p.theme + (s.privateMode ? ' private' : '') + (p.reducedMotion ? ' still' : '')}
       style={{ '--accent': s.privateMode ? '#aa86ff' : p.accent } as CSSProperties}
     >
-      <Tabstrip s={s} t={t} reset={reset} />
+      <Tabstrip s={raw} t={t} reset={() => resetRef.current()} search={() => handler.current('tabSearch')} />
       <div className="toolbar">
         <div className="side-button">
           <Button
@@ -583,14 +678,18 @@ function Browser({ raw }: { raw: State }) {
             }
             extra={existing ? 'saved' : ''}
             icon={Star}
-            disabled={prefs}
+            disabled={prefs || (!!tab.url && !regular)}
             click={() => edit()}
           />
         </form>
         <Button
-          title={t('Защита и разрешения', 'Privacy and permissions')}
-          extra="protect"
-          icon={ShieldCheck}
+          title={
+            compatible
+              ? t('Режим совместимости включён', 'Compatibility mode enabled')
+              : t('Защита и разрешения', 'Privacy and permissions')
+          }
+          extra={compatible ? 'protect compatible' : 'protect'}
+          icon={compatible ? ShieldAlert : ShieldCheck}
           click={() => call('menu', 'security')}
         />
         {web && (
@@ -620,6 +719,39 @@ function Browser({ raw }: { raw: State }) {
       {/* Native site views sit above the React shell. Reserve the menu's height while typing. */}
       {web && !fullPage && suggest.height > 0 && (
         <div aria-hidden style={{ height: suggest.height, flex: 'none', background: 'var(--bar)' }} />
+      )}
+      {p.showBookmarksBar && (
+        <nav
+          className="favorite-bar"
+          aria-label={t('Панель избранного', 'Favorites bar')}
+          onWheel={(e) => {
+            e.currentTarget.scrollLeft += e.deltaY
+          }}
+        >
+          <button onClick={() => act('bookmarks')} title={t('Все закладки', 'All bookmarks')}>
+            <Bookmark size={14} />
+            {t('Закладки', 'Bookmarks')}
+          </button>
+          {l.bookmarks
+            .filter((b) => b.favorite)
+            .map((b) => (
+              <button
+                key={b.id}
+                title={b.title + ' · ' + b.url}
+                onClick={(e) => (e.ctrlKey ? call('open', b.url) : navigate(b.url))}
+                onAuxClick={(e) => {
+                  if (e.button === 1) call('open', b.url)
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  edit(b)
+                }}
+              >
+                <SiteIcon size={14} url={b.url} />
+                <span>{b.title}</span>
+              </button>
+            ))}
+        </nav>
       )}
       {info && !draft && (
         <div className="feedback" role="status">
@@ -778,14 +910,20 @@ function Browser({ raw }: { raw: State }) {
           close={() => {
             notify('')
             editDraft(undefined)
+            restorePageFocus()
           }}
         />
       )}
       {palette && (
         <Palette
+          key={palette}
+          tabsOnly={palette === 'tabs'}
           t={t}
           commands={commands}
-          close={() => showPalette(false)}
+          close={() => {
+            showPalette(false)
+            restorePageFocus()
+          }}
           run={(name) => {
             showPalette(false)
             requestAnimationFrame(() => handler.current(name))

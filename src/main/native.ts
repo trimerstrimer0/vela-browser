@@ -4,6 +4,9 @@ import type { Suggestion, BrowserProfile, ImportResult } from '../shared'
 declare const __VELA_NATIVE_SHA256__: string
 const expected = typeof __VELA_NATIVE_SHA256__ === 'undefined' ? undefined : __VELA_NATIVE_SHA256__
 const core = require(verifiedCore(__dirname, expected))
+export function isLocalDrive(drive: string): boolean {
+  return core.isLocalDrive(drive)
+}
 export class NativeStore {
   private readonly db
   constructor(dir: string, privateMode: boolean) {

@@ -50,12 +50,19 @@ if (!process.versions.electron) {
       const ses = session.fromPartition('persist:protection-test')
       let changes = 0
       let downloadChanges = 0
+      const originalHandler = ses.setPermissionRequestHandler
+      let requestPermission
+      ses.setPermissionRequestHandler = (handler) => {
+        requestPermission = handler
+        return originalHandler.call(ses, handler)
+      }
       const manager = new Protection(
         ses,
         store,
         () => changes++,
         () => downloadChanges++,
       )
+      ses.setPermissionRequestHandler = originalHandler
       const win = new BrowserWindow({
         show: false,
         webPreferences: { session: ses, sandbox: true, contextIsolation: true, nodeIntegration: false },
@@ -222,6 +229,25 @@ if (!process.versions.electron) {
         )
         assert.equal(childPermission, 'denied')
         manager.permission(url, 'notifications', null)
+        // Exercise the policy directly so hidden test windows never need a display transition.
+        const fullscreen = (frame) =>
+          new Promise((reply) => {
+            requestPermission(tab, 'fullscreen', reply, { isMainFrame: false, requestingUrl: frame.url })
+          })
+        const player = tab.mainFrame.frames[0]
+        manager.permission(url, 'fullscreen', false)
+        assert.equal(await fullscreen(player), false)
+        manager.permission(url, 'fullscreen', null)
+        assert.equal(await fullscreen(player), true)
+        view.setVisible(false)
+        assert.equal(await fullscreen(player), false)
+        view.setVisible(true)
+        await tab.executeJavaScript(
+          'new Promise(resolve => {const f=document.querySelector("iframe"); f.allowFullscreen=true; f.onload=()=>resolve(true); f.src=' +
+            JSON.stringify('http://localhost:' + port + '/other') +
+            '})',
+        )
+        assert.equal(await fullscreen(tab.mainFrame.frames[0]), false)
       } finally {
         dialog.showMessageBox = show
         win.contentView.removeChildView(view)
@@ -260,6 +286,37 @@ if (!process.versions.electron) {
       // Both origins use the same loopback server. Chromium treats localhost and 127.0.0.1
       // as distinct, trustworthy sites, allowing Secure cookies without a test certificate.
       const third = 'http://localhost:' + port
+      const metrics = ['doubleclick.net', 'statcounter.com']
+      const exactOrigins = [
+        third,
+        'http://test.doubleclick.net:' + port,
+        'http://127.0.0.1',
+        url.replace('http:', 'https:'),
+      ].join('\n')
+      store.set({ blockAds: true, blockTrackers: true, compatibilitySites: exactOrigins })
+      for (const host of metrics) assert.equal(await fetchMetric(host), 'blocked')
+      // An exception for an embedded site must not relax the actual top-level page.
+      await web.executeJavaScript(
+        'new Promise(resolve => { const f=document.createElement("iframe"); f.onload=()=>resolve(true); f.src=' +
+          JSON.stringify(third + '/embedded') +
+          '; document.body.append(f) })',
+      )
+      const embedded = web.mainFrame.frames.find((frame) => frame.origin === third)
+      assert.ok(embedded)
+      const embeddedMetric = () =>
+        embedded.executeJavaScript(
+          'fetch(' +
+            JSON.stringify('http://test.doubleclick.net:' + port + '/metric') +
+            ').then(r=>r.text()).catch(()=>"blocked")',
+        )
+      assert.equal(await embeddedMetric(), 'blocked')
+      store.set({ compatibilitySites: third + '\n' + url })
+      for (const host of metrics) assert.equal(await fetchMetric(host), 'ok')
+      assert.equal(await embeddedMetric(), 'ok')
+      store.set({ compatibilitySites: '' })
+      assert.equal(await embeddedMetric(), 'blocked')
+      assert.equal(trackingRequests, 5)
+      console.log('PASS exact top-level exceptions, nested frames, destination and protocol/port isolation')
       const cookieProbe = (origin, value) =>
         web.executeJavaScript(
           'fetch(' +
@@ -279,15 +336,25 @@ if (!process.versions.electron) {
       store.set({ blockCookies: false })
       assert.equal(await cookieProbe(third, 'after'), 'probe=allowed')
       assert.equal(await storedProbe(third), 'after')
-      store.set({ blockCookies: true })
+      store.set({ blockCookies: true, compatibilitySites: third })
+      assert.equal(await cookieProbe(third, 'denied'), '')
+      assert.equal(await storedProbe(third), 'after')
+      store.set({ compatibilitySites: url })
+      assert.equal(await cookieProbe(third, 'exception'), 'probe=after')
+      assert.equal(await storedProbe(third), 'exception')
+      store.set({ compatibilitySites: '' })
+      assert.equal(await cookieProbe(third, 'removed'), '')
+      assert.equal(await storedProbe(third), 'exception')
       console.log('PASS third-party Cookie and Set-Cookie filtering, first-party access and live toggles')
       // A 1.1 profile persisted the old prompt default alongside the selected directory.
       const profile = path.join(dir, 'upgraded')
+      const customDownloads = path.join(dir, 'Мои файлы')
+      fs.mkdirSync(customDownloads)
       const legacy = new (require('../dist/vela.node').Database)(profile, false)
-      legacy.call('set', JSON.stringify({ askDownload: true, downloadDir: downloads }))
+      legacy.call('set', JSON.stringify({ askDownload: true, downloadDir: customDownloads }))
       legacy.close()
       const upgraded = new Store(profile, false)
-      assert.equal(upgraded.settings().downloadDir, downloads)
+      assert.equal(upgraded.settings().downloadDir, customDownloads)
       assert.equal(upgraded.settings().askDownloadLocation, false)
       const otherSession = session.fromPartition('persist:protection-upgraded')
       const otherManager = new Protection(otherSession, upgraded, () => {})
@@ -301,6 +368,44 @@ if (!process.versions.electron) {
         },
       })
       await other.loadURL(url + '/')
+      let selectedPath, saveOptions
+      otherSession.once('will-download', (event, item) => {
+        selectedPath = item.getSavePath()
+        saveOptions = item.getSaveDialogOptions()
+        if (!selectedPath) event.preventDefault()
+      })
+      other.webContents.downloadURL(url + '/prompt/xlsx')
+      await wait(() => selectedPath !== undefined)
+      assert.equal(selectedPath, path.join(customDownloads, 'sample.xlsx'))
+      assert.ok(!saveOptions.title && !saveOptions.defaultPath)
+      await wait(() => upgraded.downloads()[0]?.state === 'completed')
+      assert.equal(fs.readFileSync(selectedPath, 'utf8'), 'plain fixture')
+      assert.equal(fs.existsSync(path.join(downloads, 'sample.xlsx')), false)
+      upgraded.clearDownloads()
+      const unavailable = path.join(dir, 'missing-volume')
+      upgraded.set({ downloadDir: unavailable })
+      const originalError = dialog.showErrorBox
+      let failure, prevented
+      dialog.showErrorBox = (title, message) => {
+        failure = { title, message }
+      }
+      try {
+        otherSession.once('will-download', (event) => {
+          prevented = event.defaultPrevented
+          if (!prevented) event.preventDefault()
+        })
+        other.webContents.downloadURL(url + '/prompt/missing')
+        await wait(() => prevented !== undefined)
+        assert.equal(prevented, true)
+        assert.match(failure.message, /папку загрузок/)
+        assert.equal(upgraded.downloads().length, 0)
+        assert.equal(fs.existsSync(unavailable), false)
+        assert.equal(fs.existsSync(path.join(downloads, 'sample.missing')), false)
+      } finally {
+        dialog.showErrorBox = originalError
+      }
+      upgraded.set({ downloadDir: downloads })
+      console.log('PASS legacy custom folder, no Save As, missing folder cancellation and recovery')
       fs.writeFileSync(path.join(downloads, 'report.txt'), 'keep')
       const parallel = () => [...store.downloads(), ...upgraded.downloads()]
       web.downloadURL(url + '/parallel/one')
@@ -335,32 +440,99 @@ if (!process.versions.electron) {
         'PASS automatic Windows Downloads, 1.1 settings upgrade, concurrent filenames across profiles',
       )
 
-      // Inspect the actual DownloadItem before Chromium opens a native dialog. Route the
-      // inert test response to a temporary text file to avoid interaction on test machines.
-      async function prompt(ext, expectedTitle) {
+      // Observe Chromium's chosen path before redirecting the inert fixtures to text files.
+      const originalConfirm = dialog.showMessageBoxSync
+      const confirmations = []
+      let decision = 1
+      dialog.showMessageBoxSync = (...args) => {
+        confirmations.push(args.at(-1))
+        return decision
+      }
+      async function prompt(ext, warning, ask = false) {
         const destination = path.join(downloads, 'prompt-' + ext + '.txt')
-        let options
-        ses.once('will-download', (_, item) => {
+        const before = confirmations.length
+        let options, automaticPath
+        ses.once('will-download', (event, item) => {
+          if (event.defaultPrevented) return
           options = item.getSaveDialogOptions()
+          automaticPath = item.getSavePath()
           item.setSavePath(destination)
         })
         web.downloadURL(url + '/prompt/' + ext)
         await wait(() => store.downloads().some((d) => d.path === destination && d.state === 'completed'))
-        assert.equal(options.title, expectedTitle)
+        assert.equal(confirmations.length - before, warning ? 1 : 0, ext)
+        if (warning) {
+          const prompt = confirmations.at(-1)
+          assert.equal(prompt.defaultId, 0)
+          assert.equal(prompt.cancelId, 0)
+          assert.deepEqual(prompt.buttons, ['Отмена', 'Скачать'])
+          assert.ok(prompt.detail.includes(url))
+          assert.doesNotMatch(prompt.detail, /\p{Cf}/u)
+        }
+        if (ask) assert.equal(options.title, 'Сохранить файл')
+        else assert.ok(!options.title && !options.defaultPath, ext)
+        const proposed = ask ? options.defaultPath : automaticPath
         if (ext === 'bidi') {
-          assert.equal(path.dirname(options.defaultPath), downloads)
-          assert.doesNotMatch(options.defaultPath, /\p{Cf}/u)
-        } else assert.equal(options.defaultPath, path.join(downloads, 'sample.' + ext))
+          assert.equal(path.dirname(proposed), downloads)
+          assert.doesNotMatch(proposed, /\p{Cf}/u)
+        } else assert.equal(proposed, path.join(downloads, 'sample.' + ext))
         assert.equal(fs.readFileSync(destination, 'utf8'), 'plain fixture')
       }
-      for (const ext of ['exe', 'exe.txt', 'cmd.zip', 'jpg', 'bidi'])
-        await prompt(ext, 'Проверьте источник перед сохранением файла')
-      store.set({ askDownloadLocation: true })
-      await prompt('txt', 'Сохранить файл')
+      try {
+        for (const ext of ['xlsx', 'docx', 'pptx', 'doc', 'rar', 'dxf', 'arbitrary', 'pdf'])
+          await prompt(ext, false)
+        for (const ext of ['exe', 'exe.txt', 'cmd.zip', 'jpg', 'bidi', 'ps1', 'docm', 'html'])
+          await prompt(ext, true)
+        store.set({ askDownloadLocation: true })
+        await prompt('txt', false, true)
+        await prompt('bat', true, true)
+        store.set({ askDownloadLocation: false })
+        const count = store.downloads().length
+        decision = 0
+        let cancelled
+        ses.once('will-download', (event) => {
+          cancelled = event.defaultPrevented
+        })
+        web.downloadURL(url + '/prompt/msi')
+        await wait(() => cancelled !== undefined)
+        assert.equal(cancelled, true)
+        assert.equal(store.downloads().length, count)
+        assert.equal(fs.existsSync(path.join(downloads, 'sample.msi')), false)
+        const privateSession = session.fromPartition('protection-private')
+        const privatePath = path.join(dir, 'private')
+        const privateStore = new Store(privatePath, true)
+        const privateManager = new Protection(privateSession, privateStore, () => {})
+        const privateWindow = new BrowserWindow({
+          show: false,
+          webPreferences: { session: privateSession, sandbox: true },
+        })
+        await privateWindow.loadURL(url)
+        const previous = confirmations.length
+        privateStore.set({ language: 'en' })
+        fs.writeFileSync(path.join(downloads, 'sample.docx'), 'keep')
+        privateWindow.webContents.downloadURL(url + '/prompt/docx')
+        await wait(() => privateStore.downloads()[0]?.state === 'completed')
+        assert.equal(confirmations.length, previous)
+        assert.equal(fs.readFileSync(path.join(downloads, 'sample.docx'), 'utf8'), 'keep')
+        assert.equal(fs.readFileSync(path.join(downloads, 'sample (1).docx'), 'utf8'), 'plain fixture')
+        privateWindow.webContents.downloadURL(url + '/prompt/ps1')
+        await wait(() => confirmations.length > previous)
+        assert.deepEqual(confirmations.at(-1).buttons, ['Cancel', 'Download'])
+        assert.equal(privateStore.downloads().length, 1)
+        assert.equal(store.downloads().length, count)
+        privateWindow.destroy()
+        privateManager.dispose()
+        privateStore.close()
+        const reopenedPrivate = new Store(privatePath, true)
+        assert.equal(reopenedPrivate.downloads().length, 0)
+        reopenedPrivate.close()
+      } finally {
+        dialog.showMessageBoxSync = originalConfirm
+      }
       store.set({ askDownloadLocation: false, downloadDir: dir })
       store.clearDownloads()
       console.log(
-        'PASS warnings for executable names, double extensions, active content, directional controls and optional save dialog',
+        'PASS automatic documents and unknown formats, optional picker, separate safety confirmation, cancellation and private downloads',
       )
       const first = () => store.data().downloads[0]
       const beforeDownload = changes

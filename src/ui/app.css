@@ -41,8 +41,7 @@ button {
   cursor: pointer;
   transition:
     background-color 0.14s,
-    color 0.14s,
-    transform 0.16s;
+    color 0.14s;
   -webkit-app-region: no-drag;
 }
 button:disabled {
@@ -70,8 +69,8 @@ svg {
 svg.lucide {
   stroke-width: 1.75;
 }
-button:active:not(:disabled) {
-  transform: scale(0.97);
+.ib:active:not(:disabled) {
+  background: var(--tint);
 }
 .shell {
   --bg: #101113;
@@ -187,8 +186,14 @@ button:active:not(:disabled) {
   height: 31px;
   flex: 0 1 216px;
   width: 216px;
-  min-width: 108px;
-  border-radius: 8px;
+  min-width: 34px;
+  container: tab / inline-size;
+  overflow: hidden;
+  position: relative;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+  border-radius: 7px;
   gap: 9px;
   padding: 0 6px 0 11px;
   font-size: 12px;
@@ -201,7 +206,7 @@ button:active:not(:disabled) {
   background: var(--selected);
   color: var(--text);
   border-color: color-mix(in srgb, var(--line) 75%, var(--text) 5%);
-  box-shadow: 0 1px 3px #0001;
+  box-shadow: inset 0 -2px var(--accent);
 }
 .tab.active > svg:first-child {
   color: var(--accent);
@@ -228,9 +233,9 @@ button:active:not(:disabled) {
   object-fit: contain;
 }
 .tab.pinned {
-  width: 55px;
-  flex-basis: 55px;
-  min-width: 55px;
+  width: 46px;
+  flex-basis: 46px;
+  min-width: 46px;
   padding: 0;
   gap: 6px;
   justify-content: center;
@@ -246,6 +251,58 @@ button:active:not(:disabled) {
 .tab > button:hover {
   background: color-mix(in srgb, var(--muted) 25%, transparent);
   color: var(--text);
+}
+.tab > :is(img, button) {
+  flex: none;
+}
+@container tab (max-width: 94px) {
+  .tab:not(.pinned) > svg:not(:first-child) {
+    display: none;
+  }
+  .tab:not(.active, :hover, :focus-within) > button {
+    display: none;
+  }
+}
+@container tab (max-width: 60px) {
+  .tab:not(.pinned) > :is(span, button) {
+    display: none;
+  }
+  .tab:not(.pinned) > :first-child {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+  }
+  .tab:not(.pinned):is(:hover, :focus-within) > button {
+    display: grid;
+    position: absolute;
+    inset: 0;
+    margin: auto 3px auto auto;
+  }
+  .tab:not(.pinned):is(:hover, :focus-within) > :first-child {
+    margin-left: 6px;
+  }
+}
+@container tab (max-width: 32px) {
+  .tab:not(.pinned):is(:hover, :focus-within) > :first-child {
+    margin: auto;
+  }
+  .tab:not(.pinned):is(:hover, :focus-within) > button {
+    display: none;
+  }
+  .tab.active:not(.pinned):hover > button {
+    display: grid;
+    margin: auto;
+    background: var(--selected);
+  }
+}
+.titlebar .search-tabs {
+  height: 28px;
+  width: 28px;
+  margin-inline: 5px 8px;
+}
+.titlebar .search-tabs > svg {
+  width: 16px;
+  height: 16px;
 }
 .marker {
   box-shadow: inset 3px 0 var(--accent) !important;
@@ -392,7 +449,6 @@ button:active:not(:disabled) {
   width: clamp(318px, 29vw, 382px);
   flex: none;
   min-height: 0;
-  animation: fade 0.18s ease-out;
 }
 .rail,
 .rail-scroll,
@@ -495,7 +551,6 @@ button:active:not(:disabled) {
   align-items: center;
   margin: auto;
   padding: clamp(38px, 22cqh, 285px) 0 82px;
-  animation: fade 0.34s ease-out;
 }
 .private-hint {
   display: flex;
@@ -861,7 +916,6 @@ dialog {
 }
 dialog::backdrop {
   background: #05070c66;
-  backdrop-filter: blur(7px);
 }
 dialog header,
 dialog footer,
@@ -987,6 +1041,63 @@ dialog .remove {
   .rail .ib.on:before {
     left: -5px;
   }
+}
+.palette small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.palette kbd {
+  flex: none;
+}
+.toolbar .compatible {
+  color: #e7a245;
+}
+.favorite-bar {
+  height: 31px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+  padding: 0 9px;
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 4px;
+  flex: none;
+}
+.favorite-bar button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 25px;
+  max-width: 175px;
+  padding: 0 8px;
+  font-size: 12px;
+  color: var(--icons);
+  border-radius: 5px;
+}
+.favorite-bar button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.favorite-bar span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.favorite-bar button:first-child {
+  font-weight: 550;
+  color: var(--text);
+}
+.shell.still *,
+.shell.still *::before,
+.shell.still *::after {
+  animation: none !important;
+  transition: none !important;
 }
 @media (prefers-reduced-motion: reduce) {
   *,

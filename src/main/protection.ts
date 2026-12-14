@@ -44,7 +44,47 @@ function permissionWindow(wc: WebContents) {
       ),
   )
 }
-type Request = Electron.OnBeforeSendHeadersListenerDetails | Electron.OnHeadersReceivedListenerDetails
+type Request =
+  | Electron.OnBeforeRequestListenerDetails
+  | Electron.OnBeforeSendHeadersListenerDetails
+  | Electron.OnHeadersReceivedListenerDetails
+// Never use the subresource, referrer or initiating iframe to grant an exception.
+// A detached document must not inherit the next page's exception during navigation.
+function compatibilityCheck(store: Store) {
+  let cached = ''
+  let origins = new Set<string>()
+  return (details: Request) => {
+    const entries = store.settings().compatibilitySites
+    if (!entries || details.resourceType === 'mainFrame') return false
+    if (cached !== entries) {
+      cached = entries
+      origins = new Set(
+        entries
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line && line === webOrigin(line)),
+      )
+    }
+    try {
+      const frame = details.frame
+      const top = frame?.top
+      const wc = details.webContents
+      return !!(
+        frame &&
+        !frame.detached &&
+        top &&
+        !top.detached &&
+        wc &&
+        !wc.isDestroyed() &&
+        top === wc.mainFrame &&
+        origins.has(top.origin) &&
+        webOrigin(wc.getURL()) === top.origin
+      )
+    } catch {
+      return false
+    }
+  }
+}
 function thirdParty(details: Request) {
   if (details.resourceType === 'mainFrame') return false
   let page = ''
@@ -69,37 +109,83 @@ const permissionNames: Record<string, string> = {
   'screen-wake-lock': 'управлению спящим режимом экрана',
   'local-fonts': 'локальным шрифтам',
 }
-const reserved = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i
-const automatic =
-  /^\.(?:avif|bmp|gif|jpeg|jpg|png|webp|heic|tiff?|wav|mp3|ogg|flac|m4a|aac|mp4|mov|webm|mkv|txt|md|csv|json|pdf|zip|7z|rar|gz|tar|bz2|epub)$/i
-const embeddedProgram =
-  /\.(?:exe|msi|msix|msp|com|bat|cmd|scr|pif|cpl|ps1|vbs?|vbe|ws[fh]|jse?|hta|lnk|url|reg|jar|dll|chm|scf|appx)\s*\./i
+const reserved = /^(con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i
+// Unknown document formats can save automatically. Flag known active formats even
+// when a second extension follows them or Unicode disguises the extension.
+const activeExtensions = new Set([
+  ...'exe msi msix msixbundle msp mst msu com scr pif cpl appx appxbundle appinstaller application gadget'.split(
+    ' ',
+  ),
+  ...'bat cmd ps1 ps1xml psd1 psm1 vb vbs vbe wsc wsf wsh js mjs jse hta shb shs sct py pyw pl rb sh bash command'.split(
+    ' ',
+  ),
+  ...'lnk url reg jar jnlp dll ocx chm scf inf ins isp msc desktop dmg pkg iso img vhd vhdx rdp'.split(' '),
+  ...'settingcontent-ms library-ms search-ms html htm xhtml mht mhtml svg svgz'.split(' '),
+  ...'docm dotm xlsm xltm xlam xll xlm xla pptm ppsm potm ppam sldm'.split(' '),
+])
 const activeContent =
-  /^(?:application\/(?:vnd\.microsoft\.portable-executable|x-msdownload|x-dosexec|x-msdos-program|x-msi|x-sh|xhtml\+xml|(?:x-)?javascript)|text\/(?:html|javascript)|image\/svg\+xml)(?:$|;)/i
-function automaticDownload(item: DownloadItem, name: string) {
-  if (name !== item.getFilename() || !automatic.test(extname(name)) || activeContent.test(item.getMimeType()))
-    return false
+  /^(?:application\/(?:vnd\.microsoft\.portable-executable|x-msdownload|x-dosexec|x-msdos-program|x-msi|x-sh|x-executable|java-archive|xhtml\+xml|(?:x-)?javascript)|text\/(?:html|javascript)|image\/svg\+xml)(?:$|;)/i
+function requiresConfirmation(item: DownloadItem, name: string) {
+  const raw = item.getFilename()
+  const parts = name.normalize('NFKC').toLowerCase().split('.')
+  if (
+    name !== raw ||
+    parts.slice(1).some((part) => activeExtensions.has(part.trim())) ||
+    activeContent.test(item.getMimeType())
+  )
+    return true
   // Chromium may already have replaced Unicode control marks in the suggested name.
   const header = item.getContentDisposition()
-  if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(header)) return false
+  if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(header)) return true
   if (/filename\*\s*=/i.test(header) && header.includes('%')) {
     try {
-      if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(decodeURIComponent(header))) return false
+      if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(decodeURIComponent(header))) return true
     } catch {
-      return false
+      return true
     }
   }
-  return !embeddedProgram.test(name.normalize('NFKC'))
+  return false
+}
+function confirmDownload(item: DownloadItem, name: string, english: boolean, wc?: WebContents) {
+  const source = URL.parse(item.getURL())?.origin
+  const origin = (source && webOrigin(source)) || (english ? 'Unknown source' : 'Неизвестный источник')
+  const options: Electron.MessageBoxSyncOptions = {
+    type: 'warning',
+    title: 'Vela',
+    message: english ? 'Download a potentially unsafe file?' : 'Скачать потенциально опасный файл?',
+    detail:
+      name +
+      '\n' +
+      origin +
+      '\n\n' +
+      (english
+        ? 'Only download files from sources you trust.'
+        : 'Скачивайте файлы только из надёжных источников.'),
+    buttons: english ? ['Cancel', 'Download'] : ['Отмена', 'Скачать'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  }
+  // Chromium needs a path or a cancellation before will-download returns.
+  const parent = wc && permissionWindow(wc)
+  return (parent ? dialog.showMessageBoxSync(parent, options) : dialog.showMessageBoxSync(options)) === 1
 }
 function safeName(raw: string) {
   const name = basename(raw)
     .replace(/[\\/<>:"|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '_')
-    .replace(/[. ]+$/, '')
     .trim()
+    .replace(/[. ]+$/, '')
   const suffix = extname(name)
-  if (!name || reserved.test(name) || name.startsWith('.')) return 'download' + suffix.slice(0, 16)
+  const ext = suffix.length <= 16 ? suffix : ''
+  if (!name || reserved.test(name) || name.startsWith('.') || /^desktop\.ini$/i.test(name))
+    return 'download' + ext
   if (name.length < 180) return name
-  return name.slice(0, 150) + suffix.slice(0, 16)
+  return (
+    name
+      .slice(0, 150)
+      .toWellFormed()
+      .replace(/[. ]+$/, '') + ext
+  )
 }
 
 // All profiles and private windows share the main process. Chromium may not create
@@ -143,17 +229,18 @@ export class Protection {
     private readonly downloadsChanged: () => void = changed,
   ) {
     const filter = { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }
+    const compatible = compatibilityCheck(store)
     ses.webRequest.onBeforeRequest(filter, (details, respond) => {
       if (details.resourceType === 'mainFrame') return respond({})
       const { blockAds, blockTrackers } = store.settings()
       if (!blockAds && !blockTrackers) return respond({})
-      respond({ cancel: blockRequest(details.url, blockAds, blockTrackers) })
+      respond({ cancel: blockRequest(details.url, blockAds, blockTrackers) && !compatible(details) })
     })
     ses.webRequest.onBeforeSendHeaders(filter, (details, respond) => {
       const headers = details.requestHeaders
       if (!store.settings().blockCookies) return respond({})
       const keys = Object.keys(headers).filter((k) => /^cookie2?$/i.test(k))
-      if (!keys.length || !thirdParty(details)) return respond({})
+      if (!keys.length || !thirdParty(details) || compatible(details)) return respond({})
       for (const key of keys) delete headers[key]
       respond({ requestHeaders: headers })
     })
@@ -161,7 +248,7 @@ export class Protection {
       const headers = details.responseHeaders
       if (!store.settings().blockCookies || !headers) return respond({})
       const keys = Object.keys(headers).filter((k) => /^set-cookie2?$/i.test(k))
-      if (!keys.length || !thirdParty(details)) return respond({})
+      if (!keys.length || !thirdParty(details) || compatible(details)) return respond({})
       for (const key of keys) delete headers[key]
       respond({ responseHeaders: headers, statusLine: details.statusLine })
     })
@@ -173,7 +260,7 @@ export class Protection {
         this.disposed ||
         !wc ||
         !Object.hasOwn(permissionNames, kind) ||
-        !details.isMainFrame ||
+        (!details.isMainFrame && (kind !== 'fullscreen' || !permissionWindow(wc))) ||
         !currentOrigin(wc, origin) ||
         (details.requestingUrl !== undefined && webOrigin(details.requestingUrl) !== origin) ||
         (details.embeddingOrigin !== undefined && webOrigin(details.embeddingOrigin) !== origin) ||
@@ -190,7 +277,9 @@ export class Protection {
         this.disposed ||
         !wc ||
         !Object.hasOwn(permissionNames, kind) ||
-        !details.isMainFrame ||
+        // Only same-origin, secure embedded players can pass the origin checks below.
+        // Chromium also requires user activation and the document's fullscreen policy.
+        (!details.isMainFrame && (kind !== 'fullscreen' || !permissionWindow(wc))) ||
         !currentOrigin(wc, origin) ||
         ('securityOrigin' in details &&
           details.securityOrigin !== undefined &&
@@ -300,21 +389,25 @@ export class Protection {
   private start = (event: Electron.Event, item: DownloadItem, wc?: WebContents) => {
     if (this.disposed) return event.preventDefault()
     const prefs = this.store.settings()
-    const name = safeName(item.getFilename())
-    const autoSave = automaticDownload(item, name)
+    const english = prefs.language === 'en'
+    let name: string
     let target: ReturnType<typeof reserveTarget> | undefined
     let path = ''
     try {
+      name = safeName(item.getFilename())
+      if (requiresConfirmation(item, name) && !confirmDownload(item, name, english, wc))
+        return event.preventDefault()
+      if (this.disposed) return event.preventDefault()
       const dir = prefs.downloadDir || app.getPath('downloads')
       if (!isAbsolute(dir)) throw new Error('Выберите папку загрузок в настройках.')
       if (!prefs.downloadDir && !existsSync(dir)) mkdirSync(dir, { recursive: true })
       if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory())
         throw new Error('Выберите папку загрузок в настройках.')
       target = reserveTarget(dir, name)
-      if (prefs.askDownloadLocation || !autoSave) {
+      if (prefs.askDownloadLocation) {
         item.setSaveDialogOptions({
           defaultPath: target.path,
-          title: autoSave ? 'Сохранить файл' : 'Проверьте источник перед сохранением файла',
+          title: english ? 'Save file' : 'Сохранить файл',
         })
       } else {
         path = target.path
@@ -399,6 +492,7 @@ export class Protection {
     const dataTypes: NonNullable<Electron.ClearDataOptions['dataTypes']> = []
     if (types.includes('history')) this.store.clearHistory()
     if (types.includes('permissions')) {
+      if (this.store.settings().compatibilitySites) this.store.set({ compatibilitySites: '' })
       for (const { controller } of this.prompts.values()) controller.abort()
       this.store.clearPermissions()
     }

@@ -53,6 +53,47 @@ const navigation: [string, LucideIcon, string, string][] = [
   ['storage', HardDrive, 'Хранение данных', 'Data storage'],
   ['extra', Boxes, 'Дополнительно', 'Advanced'],
 ]
+const topics: Record<string, [string, string]> = {
+  appearance: [
+    'Тема, цвет, масштаб, панель избранного и анимации',
+    'Theme, color, zoom, favorites bar and motion',
+  ],
+  search: ['Google, Яндекс, подсказки и ярлыки', 'Google, Yandex, suggestions and aliases'],
+  home: [
+    'Фон, обои, часы, дата, виджеты и избранное',
+    'Background, wallpaper, clock, date, widgets and favorites',
+  ],
+  tabs: [
+    'Память RAM, экономия, сон, выгрузка, двойной щелчок и сессия',
+    'RAM, memory saver, sleeping tabs, double-click and session',
+  ],
+  privacy: [
+    'Реклама, трекеры, cookies, режим совместимости, исключения и очистка при выходе',
+    'Ads, trackers, cookies, compatibility mode, exceptions and clearing data on exit',
+  ],
+  security: [
+    'HTTPS, разрешения, камера, микрофон и уведомления',
+    'HTTPS, permissions, camera, microphone and notifications',
+  ],
+  passwords: ['Хранилище Windows, логины и аккаунт Google', 'Windows vault, logins and Google account'],
+  downloads: ['Папка, путь и сохранение файлов', 'Folder, path and saving files'],
+  keys: ['Команды и сочетания клавиш', 'Commands and key bindings'],
+  language: ['Язык интерфейса и перевод страниц', 'Interface language and translation'],
+  profiles: [
+    'Импорт закладок и истории из Chrome, Яндекса и других браузеров',
+    'Import bookmarks and history from Chrome, Yandex and other browsers',
+  ],
+  storage: [
+    'Удаление истории, данных сайтов, cookies и кэша',
+    'Delete history, site data, cookies and cache',
+  ],
+  extra: ['Расширения, AI-помощник, API и обновления', 'Extensions, AI assistant, API and updates'],
+}
+const memoryPresets = [
+  { ru: 'Экономия', en: 'Saver', sleepMinutes: 5, maxLiveTabs: 3 },
+  { ru: 'Баланс', en: 'Balanced', sleepMinutes: 30, maxLiveTabs: 5 },
+  { ru: 'Комфорт', en: 'Comfort', sleepMinutes: 60, maxLiveTabs: 8 },
+]
 const accentColors = [
   ['#7185ff', 'Индиго', 'Indigo'],
   ['#4a98fa', 'Синий', 'Blue'],
@@ -68,6 +109,13 @@ const bindings = [
   ['Новое окно', 'New window', 'Ctrl N'],
   ['Окно инкогнито', 'Private window', 'Ctrl Shift P'],
   ['Адресная строка', 'Address bar', 'Ctrl L'],
+  ['Адресная строка', 'Address bar', 'Alt D'],
+  ['Адресная строка', 'Address bar', 'F6'],
+  ['Открыть файл', 'Open file', 'Ctrl O'],
+  ['Поиск по вкладкам', 'Search tabs', 'Ctrl Shift A'],
+  ['Управление данными', 'Manage browsing data', 'Ctrl Shift Delete'],
+  ['Следующая вкладка', 'Next tab', 'Ctrl Tab'],
+  ['Предыдущая вкладка', 'Previous tab', 'Ctrl Shift Tab'],
   ['Поиск на странице', 'Find on page', 'Ctrl F'],
   ['Добавить закладку', 'Add bookmark', 'Ctrl D'],
   ['Закладки', 'Bookmarks', 'Ctrl Shift B'],
@@ -143,6 +191,18 @@ export function Preferences({ state, section, go, call, t }: Props) {
   const current = navigation.find(([id]) => section === id) ?? navigation[0]
   const pane = useRef<HTMLDivElement>(null)
   const p = state.settings
+  const [query, search] = useState('')
+  const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  const results = !terms.length
+    ? []
+    : navigation.filter(([id, , ru, en]) => {
+        const words = [ru, en, ...topics[id]].join(' ').toLowerCase()
+        return terms.every((term) => words.includes(term))
+      })
+  const selectSection = (id: string) => {
+    search('')
+    go('settings/' + id)
+  }
   const [aliases, setAliases] = useState(p.shortcuts)
   const [model, setModel] = useState(p.model)
   const [endpoint, setEndpoint] = useState(p.endpoint)
@@ -171,6 +231,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
   }, [p.updateUrl])
   useEffect(() => {
     pane.current?.scrollTo(0, 0)
+    search('')
     setFeedback('')
     setAIMessage('')
     setConfirm(null)
@@ -242,7 +303,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
     ['cookies', t('Cookies и хранилища сайтов', 'Cookies and site data')],
     ['cache', t('Кэш изображений и файлов', 'Cached images and files')],
     ['downloads', t('История загрузок', 'Download history')],
-    ['permissions', t('Разрешения сайтов', 'Site permissions')],
+    ['permissions', t('Разрешения сайтов и исключения', 'Site permissions and exceptions')],
   ]
   const showResult = (message: string) => (
     <div role="status" className="vp-message">
@@ -331,6 +392,24 @@ export function Preferences({ state, section, go, call, t }: Props) {
                 'defaultZoom',
                 t('Масштаб новых вкладок', 'Default zoom for new tabs'),
                 [75, 80, 90, 100, 110, 125, 150, 175, 200].map((value) => [value, value + '%']),
+              )}
+            </Group>
+            <Group title={t('Интерфейс', 'Interface')}>
+              {flag(
+                'showBookmarksBar',
+                t('Панель избранного', 'Favorites bar'),
+                t(
+                  'Показывать избранные сайты под адресной строкой.',
+                  'Show favorite sites below the address bar.',
+                ),
+              )}
+              {flag(
+                'reducedMotion',
+                t('Меньше анимаций', 'Reduce motion'),
+                t(
+                  'Отключить переходы и анимации интерфейса Vela.',
+                  'Disable transitions and animations in Vela.',
+                ),
               )}
             </Group>
             <Group title={t('Боковая панель', 'Sidebar')}>
@@ -504,8 +583,30 @@ export function Preferences({ state, section, go, call, t }: Props) {
                     ),
                 state.privateMode || p.clearOnExit,
               )}
+              {flag(
+                'closeOnDoubleClick',
+                t('Закрывать вкладку двойным щелчком', 'Double-click to close a tab'),
+                t('Закреплённые вкладки останутся открытыми.', 'Pinned tabs stay open.'),
+              )}
             </Group>
             <Group title={t('Экономия памяти', 'Memory saver')}>
+              <div className="vp-presets" role="group" aria-label={t('Режим экономии памяти', 'Memory mode')}>
+                {memoryPresets.map(({ ru, en, sleepMinutes, maxLiveTabs }) => (
+                  <button
+                    key={ru}
+                    aria-pressed={sleepMinutes === p.sleepMinutes && maxLiveTabs === p.maxLiveTabs}
+                    onClick={() => set({ sleepMinutes, maxLiveTabs })}
+                  >
+                    <strong>{t(ru, en)}</strong>
+                    <span>
+                      {maxLiveTabs}
+                      {t(' в памяти · ', ' kept · ')}
+                      {sleepMinutes}
+                      {t(' мин', ' min')}
+                    </span>
+                  </button>
+                ))}
+              </div>
               {select(
                 'sleepMinutes',
                 t('Выгружать неактивные вкладки', 'Unload inactive tabs'),
@@ -605,6 +706,25 @@ export function Preferences({ state, section, go, call, t }: Props) {
                   'This can affect sign-in through other services.',
                 ),
               )}
+            </Group>
+            <Group title={t('Режим совместимости', 'Compatibility mode')}>
+              <Row
+                title={t('Исключения для сайтов', 'Site exceptions')}
+                hint={t(
+                  'Если сайт работает неправильно, нажмите щит рядом с адресом и включите режим совместимости. Он разрешает рекламу, трекеры и сторонние cookies только для выбранного адреса.',
+                  'If a site does not work, use the shield next to its address to allow ads, trackers and third-party cookies for that origin.',
+                )}
+              />
+              {p.compatibilitySites
+                .split('\n')
+                .filter(Boolean)
+                .map((origin) => (
+                  <Row key={origin} title={<bdi dir="ltr">{origin}</bdi>}>
+                    <button className="vp-btn" onClick={() => call('removeCompatibility', origin)}>
+                      {removeText}
+                    </button>
+                  </Row>
+                ))}
             </Group>
             <Group title={t('Локальные данные', 'Local data')}>
               {flag(
@@ -724,8 +844,8 @@ export function Preferences({ state, section, go, call, t }: Props) {
               'askDownloadLocation',
               t('Спрашивать, куда сохранить файл', 'Ask where to save files'),
               t(
-                'Для программ и неизвестных типов файлов Vela всегда запрашивает подтверждение.',
-                'Vela always asks before saving programs and unrecognized file types.',
+                'Если выключено, файлы сразу попадают в выбранную папку. Для программ, скриптов и подозрительных имён нужно отдельное подтверждение.',
+                'When off, files go straight to this folder. Programs, scripts and suspicious names still require confirmation.',
               ),
             )}
           </Group>
@@ -1090,7 +1210,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
             title={t(ru, en)}
             aria-label={t(ru, en)}
             aria-current={current[0] === id ? 'page' : undefined}
-            onClick={() => go('settings/' + id)}
+            onClick={() => selectSection(id)}
           >
             <Icon size={16} />
             <span>{t(ru, en)}</span>
@@ -1100,16 +1220,64 @@ export function Preferences({ state, section, go, call, t }: Props) {
       </nav>
       <div className="vp-pane" ref={pane}>
         <div className="vp-content">
-          <h1>{t(current[2], current[3])}</h1>
-          {state.privateMode && (
-            <p className="vp-private">
-              {t(
-                'Изменения действуют до закрытия окна инкогнито.',
-                'Changes last until the private window closes.',
+          <div className="vp-search">
+            <Search size={16} />
+            <input
+              type="search"
+              autoComplete="off"
+              placeholder={t('Поиск по настройкам', 'Search settings')}
+              aria-label={t('Поиск по настройкам', 'Search settings')}
+              value={query}
+              onChange={(e) => {
+                search(e.currentTarget.value)
+                pane.current?.scrollTo(0, 0)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') search('')
+                if (e.key === 'Enter' && results.length) selectSection(results[0][0])
+              }}
+            />
+            {!query && <kbd>Ctrl F</kbd>}
+          </div>
+          {terms.length ? (
+            <>
+              <h1>{t('Результаты поиска', 'Search results')}</h1>
+              <Group>
+                {results.map(([id, Icon, ru, en]) => (
+                  <button className="vp-result" key={id} onClick={() => selectSection(id)}>
+                    <Icon size={17} />
+                    <span>
+                      {t(ru, en)}
+                      <small>{t(...topics[id])}</small>
+                    </span>
+                    <ChevronRight size={15} />
+                  </button>
+                ))}
+                {!results.length && (
+                  <Row
+                    title={t('Раздел не найден', 'No section found')}
+                    hint={t(
+                      'Попробуйте другое слово или выберите раздел слева.',
+                      'Try another word or choose a section in the sidebar.',
+                    )}
+                  />
+                )}
+              </Group>
+            </>
+          ) : (
+            <>
+              <h1>{t(current[2], current[3])}</h1>
+              {state.privateMode && (
+                <p className="vp-private">
+                  {t(
+                    'Изменения действуют до закрытия окна инкогнито.',
+                    'Changes last until the private window closes.',
+                  )}
+                </p>
               )}
-            </p>
+              {content()}
+            </>
           )}
-          {content()}
         </div>
       </div>
       <button

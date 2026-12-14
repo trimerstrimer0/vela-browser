@@ -12,6 +12,7 @@ import {
   Clock3,
   Download as DownloadIcon,
   File,
+  FileSearch,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -556,6 +557,9 @@ function Transfer({ row, call, t }: Pick<Props, 'call' | 't'> & { row: Download 
         </>
       ) : (
         <>
+          {row.state === 'completed' && (
+            <Tool icon={FileSearch} title={t('Открыть в Vela', 'Open in Vela')} onClick={action('preview')} />
+          )}
           {row.state === 'completed' && (
             <Tool
               icon={FolderOpen}

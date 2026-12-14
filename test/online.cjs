@@ -4,14 +4,24 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { setTimeout: wait } = require('node:timers/promises')
-const target = 'https://example.com/'
+const sites = {
+  example: ['https://example.com/', /Example Domain|documentation examples|примерах документации/i],
+  wikipedia: ['https://www.wikipedia.org/', /Wikipedia|Википедия/i],
+  github: ['https://github.com/', /GitHub/i],
+  yandex: ['https://ya.ru/', /Яндекс|Yandex/i],
+  google: ['https://www.google.com/', /Google/i],
+}
+const [target, expected] = sites[process.versions.electron ? process.argv[3] : process.argv[2] || 'example']
 
 if (!process.versions.electron) {
   const root = path.resolve(__dirname, '..')
   assert.ok(fs.existsSync(path.join(root, 'dist/main.cjs')), 'Build Vela first')
   const dir = fs.mkdtempSync(path.join(root, '.online-test-'))
   try {
-    const run = spawnSync(require('electron'), [__filename, dir], { stdio: 'inherit', timeout: 50000 })
+    const run = spawnSync(require('electron'), [__filename, dir, process.argv[2] || 'example'], {
+      stdio: 'inherit',
+      timeout: 50000,
+    })
     if (run.error) throw run.error
     assert.equal(run.status, 0)
     assert.ok(fs.existsSync(path.join(dir, 'passed')), 'Electron stopped before finishing the test')
@@ -24,10 +34,11 @@ if (!process.versions.electron) {
   app.setPath('userData', dir)
   app.setPath('sessionData', dir)
   app.disableHardwareAcceleration()
-  let status, failure
+  const responses = new Map()
+  let failure
   app.on('web-contents-created', (_, wc) => {
     wc.on('did-navigate', (_, url, code) => {
-      if (url === target) status = code
+      if (url.startsWith('https://')) responses.set(wc.id, { code, origin: new URL(url).origin })
     })
     wc.on('did-fail-load', (_, code, message, url, mainFrame) => {
       if (mainFrame && url === target && code !== -3) failure = new Error(message + ' (' + code + ')')
@@ -68,18 +79,29 @@ if (!process.versions.electron) {
         () =>
           w.contentView.children.find(
             (v) =>
-              v.webContents?.getURL() === target &&
+              v.webContents?.getURL().split(/[?#]/)[0] === target &&
               !v.webContents.isLoadingMainFrame() &&
               v.getVisible() &&
               v.getBounds().width > 150,
           ),
         'visible page',
       )
+      await wait(500)
+      await until(() => !view.webContents.isLoadingMainFrame(), 'finished navigation')
+      const finalUrl = view.webContents.getURL()
+      assert.equal(finalUrl.split(/[?#]/)[0], target)
+      const { code: status, origin } = await until(
+        () => responses.get(view.webContents.id),
+        'main document response',
+      )
+      assert.equal(origin, new URL(target).origin)
       assert.equal(status, 200)
       const page = await view.webContents.executeJavaScript(
         '({title:document.title, text:document.body.innerText.slice(0,300), secure:isSecureContext})',
       )
-      assert.match(page.text, /Example Domain|documentation examples|примерах документации/i)
+      assert.match(page.title + ' ' + page.text, expected)
+      assert.ok(page.text.trim().length > 10, 'Expected rendered page text')
+      assert.doesNotMatch(page.title, /captcha|robot|робот|подтвердите|access denied|just a moment/i)
       assert.equal(page.secure, true)
       await until(
         () => ui('!!document.querySelector(".omnibox .secure")?.getClientRects().length'),
@@ -87,7 +109,10 @@ if (!process.versions.electron) {
       )
       const indicator = await ui('document.querySelector(".omnibox .secure").title')
       assert.match(indicator, /HTTPS/)
-      assert.equal(await ui('document.querySelector(".omnibox input").value'), target)
+      await until(
+        async () => (await ui('document.querySelector(".omnibox input").value')) === finalUrl,
+        'address reflects final page',
+      )
       console.log('Live navigation passed', target, status, page.title, indicator)
       fs.writeFileSync(path.join(dir, 'passed'), 'ok')
       w.close()

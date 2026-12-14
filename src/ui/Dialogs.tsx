@@ -1,9 +1,10 @@
 import { useState, useRef, useLayoutEffect, type ReactNode } from 'react'
 import { X, Star, Search, CornerDownLeft, Trash2 } from 'lucide-react'
-import type { Bookmark, State } from '../shared'
+import SiteIcon from './SiteIcon'
+import type { Bookmark, State, Tab } from '../shared'
 import { call, type Translate } from './Home'
 export type Draft = Omit<Bookmark, 'id'> & { id?: number }
-export type Command = [string, string, string?]
+export type Command = [string, string, string?, Tab?]
 export function Overlay({ close, children }: { close: () => void; children: ReactNode }) {
   const dlg = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
@@ -137,19 +138,24 @@ export function Editor({
   )
 }
 export function Palette({
+  tabsOnly,
   t,
   commands,
   run,
   close,
 }: {
   t: Translate
+  tabsOnly: boolean
   commands: Command[]
   run: (name: string) => void
   close: () => void
 }) {
   const [q, set] = useState(''),
     [index, pick] = useState(0)
-  const list = commands.filter(([_, title]) => title.toLowerCase().includes(q.toLowerCase()))
+  const query = q.trim().toLowerCase()
+  const list = commands.filter(
+    ([_, title, , tab]) => title.toLowerCase().includes(query) || tab?.url.toLowerCase().includes(query),
+  )
   const current = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
     void current.current?.scrollIntoView({ block: 'nearest' })
@@ -160,13 +166,18 @@ export function Palette({
         <header>
           <Search size={18} />
           <input
-            placeholder={t('Введите команду или название вкладки', 'Search commands and tabs')}
+            placeholder={
+              tabsOnly
+                ? t('Найти вкладку по названию или адресу', 'Find a tab by title or address')
+                : t('Введите команду или название вкладки', 'Search commands and tabs')
+            }
             value={q}
             onChange={(e) => {
               set(e.target.value)
               pick(0)
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return
               if (e.key === 'Enter' && list[index]) run(list[index][0])
               if (['ArrowDown', 'ArrowUp'].includes(e.key)) {
                 e.preventDefault()
@@ -179,7 +190,7 @@ export function Palette({
           </button>
         </header>
         <div>
-          {list.map(([id, label, binding], i) => (
+          {list.map(([id, label, binding, tab], i) => (
             <button
               key={id}
               ref={index === i ? current : null}
@@ -187,7 +198,18 @@ export function Palette({
               onMouseMove={() => pick(i)}
               onClick={() => run(id)}
             >
-              <span>{label}</span>
+              {tab &&
+                (tab.icon ? (
+                  <img width={16} height={16} src={tab.icon} alt="" />
+                ) : tab.url ? (
+                  <SiteIcon url={tab.url} size={16} />
+                ) : (
+                  <img width={16} height={16} src="vela.svg" alt="" />
+                ))}
+              <span>
+                {label}
+                {tabsOnly && tab?.url && <small dir="ltr">{tab.url}</small>}
+              </span>
               {binding ? <kbd>{binding}</kbd> : <CornerDownLeft size={14} />}
             </button>
           ))}

@@ -33,6 +33,34 @@ function allowed(value: string): boolean {
   }
 }
 
+function pagePreferences(ses: Session, zoom?: number): Electron.WebPreferences {
+  return {
+    session: ses,
+    nodeIntegration: false,
+    nodeIntegrationInWorker: false,
+    nodeIntegrationInSubFrames: false,
+    contextIsolation: true,
+    sandbox: true,
+    webSecurity: true,
+    allowRunningInsecureContent: false,
+    webviewTag: false,
+    navigateOnDragDrop: false,
+    backgroundThrottling: true,
+    plugins: true,
+    safeDialogs: true,
+    spellcheck: true,
+    zoomFactor: (zoom || 100) / 100,
+  }
+}
+
+// Blob URLs are transient capabilities. Only accept a blob from the current
+// site's own origin and never expose it as a restorable session or history item.
+function sameSiteBlob(value: string, source: string) {
+  if (!value.startsWith('blob:') || value.length > 65536) return false
+  const origin = URL.parse(source)?.origin
+  return !!origin && origin !== 'null' && URL.parse(value)?.origin === origin && /^https?:/.test(origin)
+}
+
 const clean = (value: string) =>
   value
     .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
@@ -92,6 +120,12 @@ class Page {
   private lastIcon = ''
   private request = 0
   private committed = false
+  private openerOrigin = ''
+  private blankPopup = false
+  // A newly opened, uncommitted tab might deliver an attachment instead of a document.
+  initial = false
+  returnAfterDownload?: string
+  private deferredIcon?: string
   // These entries exist only in the shell. Chromium only sees web URLs.
   private previousShell?: 'home' | 'settings'
   private previousSection?: string
@@ -131,7 +165,7 @@ class Page {
 
   showShell(internal?: Tab['internal']) {
     if (!this.data.url && this.data.internal === internal) return
-    this.trail = this.data.url ? { url: this.data.url, title: this.data.title } : undefined
+    this.trail = allowed(this.data.url) ? { url: this.data.url, title: this.data.title } : undefined
     this.previousShell = undefined
     this.history = undefined
     this.release()
@@ -163,6 +197,7 @@ class Page {
 
   load(url: string, resume = false) {
     if (!allowed(url)) return
+    if (!resume) this.initial = false
     if (!this.data.url) {
       this.previousShell = this.data.internal || 'home'
       this.previousSection = this.data.section
@@ -187,12 +222,58 @@ class Page {
       if (
         this.wc !== wc ||
         seq !== this.request ||
+        !this.data.loading ||
         e.errno === -3 ||
         e.code === 'ERR_ABORTED' ||
         this.data.error
       )
         return
       this.fail(url, e.code || 'ERR_FAILED')
+    })
+  }
+
+  canRestore() {
+    return !this.initial && (!this.data.url || allowed(this.data.url))
+  }
+
+  // A will-download event may be delivered immediately before or after
+  // did-stop-loading. Defer disposal until all session listeners have run.
+  downloadStarted() {
+    const wc = this.wc
+    if (!wc || (!this.initial && !this.blankPopup)) return
+    const version = this.documentVersion
+    const current = () => this.wc === wc && version === this.documentVersion
+    setImmediate(() => {
+      if (!current()) return
+      if (this.initial && !this.committed) return this.owner.dismissAttachment(this)
+      // Sites sometimes open a blank window synchronously and set its location
+      // after preparing a file. A populated document.write preview must stay open.
+      const candidate = () =>
+        current() &&
+        this.blankPopup &&
+        !this.data.error &&
+        !this.data.pinned &&
+        !this.edited &&
+        !this.playing &&
+        !this.data.audible &&
+        wc.getURL() === 'about:blank' &&
+        !wc.isLoadingMainFrame() &&
+        !wc.navigationHistory.canGoBack()
+      if (!candidate()) return
+      void wc
+        .executeJavaScriptInIsolatedWorld(sleepWorld, [
+          {
+            code: `(() => document.URL === 'about:blank' && document.documentElement?.childNodes.length === 2 &&
+          document.head?.childNodes.length === 0 && document.body?.childNodes.length === 0 &&
+          !document.documentElement.hasAttributes() && !document.body.hasAttributes())()`,
+          },
+        ])
+        .then((empty) => {
+          if (empty === true && candidate()) this.owner.dismissAttachment(this)
+        })
+        .catch(() => {
+          /* Keep the page whenever the inspection is inconclusive. */
+        })
     })
   }
 
@@ -253,14 +334,17 @@ class Page {
     this.iconRequest?.abort()
     this.checking = undefined
     this.lastIcon = ''
+    this.deferredIcon = undefined
+    this.blankPopup = false
     this.committed = this.playing = this.edited = false
     this.data.audible = false
     this.view = undefined
-    if (!this.owner.win.isDestroyed()) this.owner.win.contentView.removeChildView(v)
+    this.owner.detachView(v)
     if (!v.webContents.isDestroyed()) v.webContents.close()
   }
 
   private fail(url: string, message: string) {
+    this.initial = false
     this.pendingVisit = undefined
     if (allowed(url)) this.data.url = url
     this.data.loading = false
@@ -271,6 +355,14 @@ class Page {
     this.owner.pageChanged(this)
   }
 
+  updateIcon() {
+    if (this.deferredIcon) {
+      const url = this.deferredIcon
+      this.deferredIcon = undefined
+      void this.favicon(url)
+    }
+  }
+
   private async favicon(url: string) {
     if (
       !allowed(url) ||
@@ -279,6 +371,10 @@ class Page {
       new URL(url).origin !== new URL(this.data.url).origin
     )
       return
+    if (!this.view?.getVisible()) {
+      this.deferredIcon = url
+      return
+    }
     this.lastIcon = url
     this.iconRequest?.abort()
     const controller = (this.iconRequest = new AbortController())
@@ -319,39 +415,39 @@ class Page {
     }
   }
 
-  private create() {
-    const view = (this.view = new WebContentsView({
-      webPreferences: {
-        session: this.owner.ses,
-        nodeIntegration: false,
-        nodeIntegrationInWorker: false,
-        nodeIntegrationInSubFrames: false,
-        contextIsolation: true,
-        sandbox: true,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-        webviewTag: false,
-        navigateOnDragDrop: false,
-        backgroundThrottling: true,
-        plugins: true,
-        safeDialogs: true,
-        spellcheck: true,
-        zoomFactor: (this.data.zoom || 100) / 100,
-      },
-    }))
+  adopt(guest: WebContents, openerOrigin: string) {
+    this.openerOrigin = openerOrigin
+    this.blankPopup = this.data.url === 'about:blank'
+    this.initial = true
+    this.data.loading = true
+    this.create(guest)
+  }
+
+  private create(guest?: WebContents) {
+    const view = (this.view = new WebContentsView(
+      guest
+        ? { webContents: guest }
+        : {
+            webPreferences: pagePreferences(this.owner.ses, this.data.zoom),
+          },
+    ))
     view.setVisible(false)
     this.owner.win.contentView.addChildView(view)
     const wc = view.webContents
+    pagesByContent.set(wc, this)
     const tab = this.data
     wc.setAudioMuted(!!tab.muted)
     const current = () => this.view === view && !wc.isDestroyed()
+    const source = () => (wc.getURL() && wc.getURL() !== 'about:blank' ? wc.getURL() : this.openerOrigin)
+    const valid = (url: string) =>
+      allowed(url) || sameSiteBlob(url, source()) || (!!guest && url === 'about:blank')
     wc.on('will-attach-webview', (e) => e.preventDefault())
     wc.on('content-bounds-updated', (e) => e.preventDefault())
     wc.on('will-navigate', (e) => {
-      if (!allowed(e.url)) e.preventDefault()
+      if (!valid(e.url)) e.preventDefault()
     })
     wc.on('will-frame-navigate', (e) => {
-      if (allowed(e.url)) return
+      if (valid(e.url)) return
       if (!e.isMainFrame && /^(about:(blank|srcdoc)|blob:|data:|chrome-extension:)/i.test(e.url)) return
       e.preventDefault()
     })
@@ -359,11 +455,30 @@ class Page {
       if (!allowed(e.url)) e.preventDefault()
     })
     wc.setWindowOpenHandler(({ url, disposition }) => {
-      if (current() && allowed(url)) {
-        if (disposition === 'new-window') this.owner.hooks.command('newWindow', url)
-        else this.owner.open(url, disposition !== 'background-tab')
+      const origin = URL.parse(source())?.origin || ''
+      if (
+        !current() ||
+        !allowed(origin) ||
+        !(allowed(url) || url === 'about:blank' || sameSiteBlob(url, origin))
+      )
+        return { action: 'deny' }
+      // Adopt Chromium's own child, preserving POST bodies, referrers, opener
+      // messaging and the original storage partition. Never use page-provided
+      // window options to construct privileged UI.
+      return {
+        action: 'allow',
+        outlivesOpener: true,
+        overrideBrowserWindowOptions: { show: false, webPreferences: pagePreferences(this.owner.ses) },
+        createWindow: (options) => {
+          const child = (options as Electron.WebContentsViewConstructorOptions).webContents!
+          if (!current() || child.session !== this.owner.ses) {
+            setImmediate(() => {
+              if (!child.isDestroyed()) child.close()
+            })
+          } else this.owner.popup(this, child, url, origin, disposition !== 'background-tab')
+          return child
+        },
       }
-      return { action: 'deny' }
     })
     wc.on('will-prevent-unload', (e) => {
       if (!current()) return
@@ -394,26 +509,29 @@ class Page {
       })
     })
     wc.on('did-navigate', (_e, url) => {
-      if (!current() || !allowed(url)) return
+      if (!current() || !valid(url)) return
       this.committed = true
+      if (url !== 'about:blank') this.blankPopup = false
+      this.initial = false
       this.edited = this.playing = false
       this.iconRequest?.abort()
       this.lastIcon = ''
+      this.deferredIcon = undefined
       tab.icon = undefined
       tab.error = undefined
       tab.url = url
-      tab.title = new URL(url).hostname
-      this.pendingVisit = url
+      tab.title = new URL(url).hostname || url
+      this.pendingVisit = allowed(url) ? url : undefined
       this.updateNavigation()
       this.owner.pageChanged(this)
     })
     wc.on('did-navigate-in-page', (_e, url, main) => {
-      if (!current() || !main || !allowed(url) || tab.error) return
+      if (!current() || !main || !valid(url) || tab.error) return
       this.documentVersion++
       const samePath = url.split('#')[0] === tab.url.split('#')[0]
       tab.url = url
       this.updateNavigation()
-      if (!samePath) {
+      if (!samePath && allowed(url)) {
         this.pendingVisit = url
         if (!wc.isLoadingMainFrame()) this.flushVisit()
       }
@@ -430,7 +548,8 @@ class Page {
         this.flushVisit()
       } else if (!this.committed && !tab.error && !wc.getURL()) {
         // A direct download or cancelled first request leaves an empty renderer.
-        if (this.previousShell === 'settings') this.owner.returnToSettings(this, true)
+        if (this.initial) this.downloadStarted()
+        else if (this.previousShell === 'settings') this.owner.returnToSettings(this, true)
         else this.showShell()
         return
       }
@@ -438,8 +557,10 @@ class Page {
       this.owner.pageChanged(this)
     })
     wc.on('page-title-updated', (_e, title) => {
-      if (current() && !tab.error && this.committed && clean(title)) {
-        tab.title = clean(title)
+      if (!current() || tab.error || !this.committed) return
+      const next = clean(title)
+      if (next && next !== tab.title) {
+        tab.title = next
         this.owner.hooks.changed()
       }
     })
@@ -447,7 +568,7 @@ class Page {
       if (current() && icons[0] && !tab.error) void this.favicon(icons[0])
     })
     wc.on('audio-state-changed', (e) => {
-      if (current()) {
+      if (current() && !!tab.audible !== e.audible) {
         tab.audible = e.audible
         this.owner.hooks.changed()
       }
@@ -463,8 +584,9 @@ class Page {
     })
     wc.on('destroyed', () => {
       if (this.view === view) {
+        this.owner.detachView(view)
         this.view = undefined
-        this.owner.close(tab.id)
+        this.owner.pageDestroyed(this)
       }
     })
     wc.on('focus', () => {
@@ -502,8 +624,18 @@ class Page {
   }
 }
 
+// Registered once per Session, irrespective of window count or tab transfers.
+const pagesByContent = new WeakMap<WebContents, Page>()
+const sessionUsers = new WeakMap<Session, number>()
+function onDownload(_event: Electron.Event, _item: Electron.DownloadItem, wc: WebContents) {
+  pagesByContent.get(wc)?.downloadStarted()
+}
+
 export class Tabs {
   private pages: Page[] = []
+  private readonly pending = new Map<Page, { openerId: string; foreground: boolean; timer: NodeJS.Timeout }>()
+  private readonly visible = new Set<WebContentsView>()
+  private focusOnLayout?: Page
   private selected?: Page
   private settingsReturnId?: string
   private companion?: Page
@@ -548,6 +680,9 @@ export class Tabs {
     readonly ses: Session,
     readonly hooks: Hooks,
   ) {
+    const users = sessionUsers.get(ses) || 0
+    if (!users) ses.on('will-download', onDownload)
+    sessionUsers.set(ses, users + 1)
     win.on('resize', this.resize)
     if (process.platform === 'win32') {
       win.on('app-command', this.appCommand)
@@ -569,6 +704,7 @@ export class Tabs {
       page === this.companion ||
       page === this.full ||
       !page.data.url ||
+      !page.canRestore() ||
       page.data.pinned ||
       page.data.sleeping ||
       page.data.error ||
@@ -599,7 +735,7 @@ export class Tabs {
     let count = 0
     const { sleepMinutes, maxLiveTabs } = this.hooks.settings()
     const live = this.pages.filter((p) => p.wc && p.data.url)
-    if (!live.length) return 0
+    if (!live.some((p) => p !== this.selected && p !== this.companion && !p.data.pinned)) return 0
     const { candidates, minimum, expired } = sleepPlan(
       live.map((p) => ({ id: p.data.id, lastActive: p.lastActive })),
       Date.now(),
@@ -673,6 +809,8 @@ export class Tabs {
     if (this.gone) return
     this.exitPageFullscreen()
     for (const p of this.pages) p.release()
+    this.clearPopups()
+    this.focusOnLayout = undefined
     this.pages = []
     this.selected = this.companion = undefined
     this.settingsReturnId = undefined
@@ -707,46 +845,83 @@ export class Tabs {
   showingPasswords() {
     return this.showingSettings('passwords')
   }
-  snapshot(): SavedWindow {
+  snapshot(persist = false): SavedWindow {
+    const pages = persist ? this.pages.filter((p) => p.canRestore()) : this.pages
+    const active =
+      persist && !this.selected?.canRestore() ? pages[0]?.data.id || '' : this.selected?.data.id || ''
+    const split = persist && !this.companion?.canRestore() ? undefined : this.companion?.data.id
     return {
-      tabs: this.pages.map((p) => ({
+      tabs: pages.map((p) => ({
         ...p.data,
         title: p.data.url ? p.data.title : this.shellTitle(p.data.internal),
       })),
-      active: this.selected?.data.id || '',
-      split: this.companion?.data.id,
+      active,
+      split: split === active ? undefined : split,
     }
+  }
+
+  private focusSelected() {
+    const page = this.selected
+    this.focusOnLayout = undefined
+    if (!page || this.gone || this.win.isDestroyed()) return
+    if (!page.data.url || page.data.error) {
+      if (this.win.isFocused()) this.win.webContents.focus()
+      return
+    }
+    if (!page.view?.getVisible()) {
+      this.focusOnLayout = page
+      return
+    }
+    if (this.win.isFocused()) page.wc?.focus()
   }
 
   layout(bounds: Rectangle | null) {
     this.bounds = bounds
     this.paint()
+    if (bounds && this.focusOnLayout && this.focusOnLayout === this.selected) this.focusSelected()
+  }
+
+  detachView(view: WebContentsView) {
+    this.visible.delete(view)
+    if (!this.win.isDestroyed()) this.win.contentView.removeChildView(view)
   }
 
   private paint() {
     if (this.gone || this.win.isDestroyed()) return
-    const [width, height] = this.win.getContentSize()
-    const b = this.full ? { x: 0, y: 0, width, height } : this.bounds
+    let b = this.bounds
+    if (this.full) {
+      const [width, height] = this.win.getContentSize()
+      b = { x: 0, y: 0, width, height }
+    }
     const split = !!this.companion && !this.full
-    for (const p of this.pages) {
-      const view = p.view
-      if (!view || !p.wc) continue
-      if (
-        !b ||
-        b.width < 4 ||
-        b.height < 1 ||
-        p.data.error ||
-        (p !== this.selected && (!split || p !== this.companion))
-      ) {
+    const visible =
+      b && b.width >= 4 && b.height >= 1 ? [this.selected, split ? this.companion : undefined] : []
+    // Hidden views are already throttled. Updating only the old and new visible
+    // pair avoids native work proportional to the total number of background tabs.
+    for (const view of this.visible) {
+      if (!visible.some((p) => p?.view === view && !p.data.error)) {
         view.setVisible(false)
-        continue
+        this.visible.delete(view)
       }
+    }
+    if (!b) return
+    for (const p of visible) {
+      const view = p?.view
+      if (!view || !p?.wc || p.data.error) continue
+      let rect = b
       if (split) {
         const left = Math.floor((b.width - 4) / 2)
         const right = (p === this.selected) === this.activeRight
-        view.setBounds({ ...b, x: right ? b.x + left + 4 : b.x, width: right ? b.width - left - 4 : left })
-      } else view.setBounds(b)
-      view.setVisible(true)
+        rect = { ...b, x: right ? b.x + left + 4 : b.x, width: right ? b.width - left - 4 : left }
+      }
+      const prev = view.getBounds()
+      if (prev.x !== rect.x || prev.y !== rect.y || prev.width !== rect.width || prev.height !== rect.height)
+        view.setBounds(rect)
+      if (!this.visible.has(view)) {
+        view.setVisible(true)
+        this.visible.add(view)
+        p.updateIcon()
+      }
     }
   }
 
@@ -757,6 +932,14 @@ export class Tabs {
   }
 
   pageChanged(page: Page) {
+    if (this.pending.has(page)) {
+      if (!page.initial) this.showPopup(page)
+      return
+    }
+    if (page !== this.selected && page !== this.companion) {
+      this.hooks.changed()
+      return
+    }
     if (page.data.error || !page.data.url) {
       if (page === this.full) this.exitPageFullscreen()
       if (page === this.selected || page === this.companion) {
@@ -771,9 +954,59 @@ export class Tabs {
     return this.selected?.data.error ? undefined : this.selected?.wc
   }
 
+  popup(opener: Page, child: WebContents, url: string, origin: string, foreground: boolean) {
+    const page = new Page(this, url)
+    // Keep a prospective child hidden until it becomes a document. Attachments
+    // go straight to the download manager without changing selection or split.
+    // If no headers arrive, let the user inspect, stop or close the slow request.
+    const timer = setTimeout(() => this.showPopup(page), 15000).unref()
+    this.pending.set(page, { openerId: opener.data.id, foreground, timer })
+    page.returnAfterDownload = opener.data.id
+    page.adopt(child, origin)
+  }
+
+  private takePopup(page: Page) {
+    const waiting = this.pending.get(page)
+    if (waiting) {
+      clearTimeout(waiting.timer)
+      this.pending.delete(page)
+    }
+    return waiting
+  }
+
+  private clearPopups() {
+    for (const page of this.pending.keys()) {
+      this.takePopup(page)
+      page.release()
+    }
+  }
+
+  private showPopup(page: Page) {
+    const waiting = this.takePopup(page)
+    if (!waiting || this.gone) return
+    this.pages.push(page)
+    if (waiting.foreground && waiting.openerId === this.selected?.data.id) this.select(page.data.id)
+    else this.hooks.changed()
+  }
+
+  pageDestroyed(page: Page) {
+    if (!this.takePopup(page)) this.close(page.data.id)
+  }
+
+  dismissAttachment(page: Page) {
+    if (this.gone || page.owner !== this) return
+    if (this.takePopup(page)) page.release()
+    else if (this.pages.includes(page)) {
+      page.release()
+      this.remove(page, true)
+    }
+  }
+
   open(url = '', foreground = true) {
     if (this.gone || (url && !allowed(url))) return
     const page = new Page(this, url)
+    page.initial = !!url
+    if (url && foreground) page.returnAfterDownload = this.selected?.data.id
     this.pages.push(page)
     if (foreground || !this.selected) this.select(page.data.id)
     else {
@@ -814,6 +1047,7 @@ export class Tabs {
     if (url) this.selected.load(url)
     else this.selected.showShell()
     this.refresh()
+    this.focusSelected()
   }
 
   focused(page: Page) {
@@ -840,11 +1074,13 @@ export class Tabs {
     }
     page.wake()
     this.refresh()
-    if (this.bounds && !page.data.error && this.win.isFocused()) page.wc?.focus()
+    this.focusSelected()
   }
 
-  private remove(page: Page) {
+  private remove(page: Page, attachment = false) {
     const index = this.pages.indexOf(page)
+    if (index === -1) return
+    const wasSelected = this.selected === page
     if (page === this.full) this.exitPageFullscreen()
     this.pages.splice(index, 1)
     if (page === this.companion) this.companion = undefined
@@ -852,19 +1088,24 @@ export class Tabs {
       const previous =
         page.data.internal === 'settings' && this.settingsReturnId
           ? this.lookup(this.settingsReturnId)
-          : undefined
+          : (attachment || page.initial) && page.returnAfterDownload
+            ? this.lookup(page.returnAfterDownload)
+            : undefined
       this.selected = this.companion || previous || this.pages[index] || this.pages[index - 1]
       this.companion = undefined
       this.selected?.wake()
     }
     if (!this.selected) this.open()
-    else this.refresh()
+    else {
+      this.refresh()
+      if (wasSelected) this.focusSelected()
+    }
   }
 
   close(id: string) {
     const page = this.lookup(id)
     if (!page || this.gone) return
-    if (page.data.url || page.data.internal)
+    if (page.canRestore() && (page.data.url || page.data.internal))
       this.hooks.closed({
         ...page.data,
         title: page.data.url ? page.data.title : this.shellTitle(page.data.internal),
@@ -926,7 +1167,7 @@ export class Tabs {
     if (page === this.full) this.exitPageFullscreen()
     if (page.view) {
       page.view.setVisible(false)
-      this.win.contentView.removeChildView(page.view)
+      this.detachView(page.view)
       destination.win.contentView.addChildView(page.view)
     }
     this.remove(page)
@@ -949,6 +1190,8 @@ export class Tabs {
     let other = id ? this.lookup(id) : this.pages.find((p) => p !== page && p.data.url && !p.data.error)
     if (id && (!other || !other.data.url || other.data.error || other === page)) return
     if (!other) {
+      if (!allowed(page.data.url))
+        throw new Error(this.english() ? 'Open another site first.' : 'Сначала откройте второй сайт.')
       other = new Page(this, page.data.url)
       this.pages.push(other)
     }
@@ -1004,14 +1247,19 @@ export class Tabs {
 
   back() {
     this.selected?.back()
+    this.focusSelected()
   }
   forward() {
     this.selected?.forward()
+    this.focusSelected()
   }
   reload() {
     if (!this.selected?.data.url) return
     if (this.selected.data.error || !this.activeWeb()) this.navigate(this.selected.data.url)
-    else this.activeWeb()?.reload()
+    else {
+      this.activeWeb()?.reload()
+      this.focusSelected()
+    }
   }
   stop() {
     this.activeWeb()?.stop()
@@ -1031,7 +1279,11 @@ export class Tabs {
     const { url, muted, pinned } = p.data
     const menu: MenuItemConstructorOptions[] = [
       { label: en ? 'New tab' : 'Новая вкладка', click: () => this.open() },
-      { label: en ? 'Duplicate' : 'Дублировать', enabled: !p.data.internal, click: () => this.open(url) },
+      {
+        label: en ? 'Duplicate' : 'Дублировать',
+        enabled: !p.data.internal && (!url || allowed(url)),
+        click: () => this.open(url),
+      },
       { label: pinned ? (en ? 'Unpin' : 'Открепить') : en ? 'Pin' : 'Закрепить', click: () => this.pin(id) },
       {
         label: muted ? (en ? 'Unmute tab' : 'Включить звук') : en ? 'Mute tab' : 'Выключить звук',
@@ -1048,7 +1300,7 @@ export class Tabs {
       },
       {
         label: en ? 'Copy address' : 'Скопировать адрес',
-        enabled: !!url,
+        enabled: allowed(url),
         click: () => clipboard.writeText(url),
       },
       separator,
@@ -1137,7 +1389,9 @@ export class Tabs {
         { label: en ? 'Forward' : 'Вперёд', enabled: !!page.data.forward, click: () => this.forward() },
         { label: en ? 'Reload' : 'Обновить', click: () => this.reload() },
         separator,
-        { label: en ? 'Bookmark' : 'В закладки', click: () => this.hooks.command('bookmark') },
+        ...(allowed(page.data.url)
+          ? [{ label: en ? 'Bookmark' : 'В закладки', click: () => this.hooks.command('bookmark') }]
+          : []),
         { label: en ? 'Reader mode' : 'Режим чтения', click: () => this.hooks.command('reader') },
         { label: en ? 'Screenshot' : 'Снимок страницы', click: () => this.hooks.command('capture') },
         { label: en ? 'Print…' : 'Печать…', click: () => page.wc?.print() },
@@ -1149,6 +1403,14 @@ export class Tabs {
     if (this.gone) return
     this.gone = true
     clearInterval(this.sleeper)
+    const users = (sessionUsers.get(this.ses) || 1) - 1
+    if (users) sessionUsers.set(this.ses, users)
+    else {
+      sessionUsers.delete(this.ses)
+      this.ses.off('will-download', onDownload)
+    }
+    this.clearPopups()
+    this.focusOnLayout = undefined
     this.win.removeListener('resize', this.resize)
     this.win.removeListener('app-command', this.appCommand)
     if (!this.win.isDestroyed()) this.win.webContents.removeListener('before-mouse-event', this.sideButton)

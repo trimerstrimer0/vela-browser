@@ -1,8 +1,17 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
+import SiteIcon from './SiteIcon'
 import { Bookmark, History, CornerDownLeft } from 'lucide-react'
 import type { State, Suggestion } from '../shared'
 import type { Translate } from './Home'
 import './suggestions.css'
+
+function siteOrigin(url: string) {
+  try {
+    return new URL(url).origin
+  } catch {
+    return ''
+  }
+}
 
 export function useSuggestions(state: State, t: Translate, navigate: (url: string) => void) {
   const mode = state.privateMode ? 'off' : state.settings.suggestions
@@ -14,7 +23,11 @@ export function useSuggestions(state: State, t: Translate, navigate: (url: strin
   const change = (value: string) => {
     sequence.current++
     select(-1)
-    setItems([])
+    if (!value.trim() || mode === 'off' || value.length > 256) setItems([])
+    else
+      setItems((current) =>
+        current.filter((row) => (row.title + ' ' + row.url).toLowerCase().includes(value.toLowerCase())),
+      )
     setText(mode === 'off' || value.length > 256 ? '' : value)
   }
   const dismiss = () => change('')
@@ -24,7 +37,7 @@ export function useSuggestions(state: State, t: Translate, navigate: (url: strin
     const timer = setTimeout(async () => {
       const rows = await window.vela.request('suggest', text).catch(() => [])
       if (sequence.current === key && Array.isArray(rows)) setItems(rows)
-    }, 90)
+    }, 55)
     return () => {
       sequence.current++
       clearTimeout(timer)
@@ -34,6 +47,11 @@ export function useSuggestions(state: State, t: Translate, navigate: (url: strin
   useEffect(() => {
     document.getElementById(id + '-' + selected)?.scrollIntoView({ block: 'nearest' })
   }, [selected, id])
+  const icons = new Map<string, string>()
+  if (items.length)
+    for (const tab of state.tabs) {
+      if (tab.icon && /^https?:/.test(tab.url)) icons.set(siteOrigin(tab.url), tab.icon)
+    }
   const open = items.length > 0 && mode !== 'off'
   function choose(row: Suggestion) {
     dismiss()
@@ -76,11 +94,18 @@ export function useSuggestions(state: State, t: Translate, navigate: (url: strin
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => choose(row)}
           >
-            {row.count ? <History size={16} /> : <Bookmark size={16} />}
+            <i className="suggest-icon" aria-hidden>
+              {icons.has(siteOrigin(row.url)) ? (
+                <img width={17} height={17} src={icons.get(siteOrigin(row.url))} alt="" />
+              ) : (
+                <SiteIcon url={row.url} size={17} />
+              )}
+            </i>
             <span>
               <b dir="auto">{row.title || row.url}</b>
               <small dir="ltr">{row.url}</small>
             </span>
+            {row.count ? <History size={13} /> : <Bookmark size={13} />}
             {index === selected ? <CornerDownLeft size={15} /> : row.count > 1 ? <em>×{row.count}</em> : null}
           </button>
         ))}

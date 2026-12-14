@@ -23,10 +23,8 @@ if (process.platform !== 'win32') {
         timeout: 60000,
       })
       if (run.error) throw run.error
-      if (run.status !== 0) {
-        process.exitCode = run.status ?? 1
-        break
-      }
+      assert.equal(run.status, 0, 'Electron failed during ' + phase)
+      assert.ok(fs.existsSync(path.join(dir, phase + '.passed')), 'Electron exited too early')
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
@@ -35,7 +33,7 @@ if (process.platform !== 'win32') {
   const { app, BrowserWindow, safeStorage } = require('electron')
   const [, , dir, phase] = process.argv
   assert.equal(path.dirname(dir), path.resolve(__dirname, '..'))
-  assert.match(path.basename(dir), /^.vault-test-[a-zA-Z0-9]+$/)
+  assert.match(path.basename(dir), /^\.vault-test-[a-zA-Z0-9]+$/)
   app.setPath('userData', dir)
   app.setPath('sessionData', dir)
   app.disableHardwareAcceleration()
@@ -82,13 +80,37 @@ if (process.platform !== 'win32') {
         }
         return bytes
       }
+      const legacyDir = path.join(dir, 'profile-legacy')
+      const legacyFile = path.join(legacyDir, 'accounts.vault')
+      const legacy = new Vault(legacyDir, 'legacy', () => {})
+      const legacyEntry = { ...entry, id: 'legacy-fixture' }
+      const migration = { op: 'migrate', master }
+      // Generate a genuine Vela 1.2 file independently of the new writer.
+      async function legacyBytes(items) {
+        const { randomBytes, createCipheriv, scryptSync } = require('node:crypto')
+        const salt = randomBytes(16),
+          iv = randomBytes(12)
+        const key = scryptSync(master, salt, 32, { N: 131072, r: 8, p: 1, maxmem: 192 * 1024 * 1024 })
+        const cipher = createCipheriv('aes-256-gcm', key, iv)
+        key.fill(0)
+        cipher.setAAD(Buffer.from('Vela vault v1/legacy'))
+        const data = Buffer.concat([cipher.update(JSON.stringify(items)), cipher.final()])
+        return safeStorage.encryptStringAsync(
+          JSON.stringify({
+            version: 1,
+            salt: salt.toString('base64'),
+            iv: iv.toString('base64'),
+            tag: cipher.getAuthTag().toString('base64'),
+            data: data.toString('base64'),
+          }),
+        )
+      }
       if (phase === 'create') {
         fs.mkdirSync(profile)
         assert.deepEqual(await request(a, 'status'), { exists: false, items: undefined })
-        assert.deepEqual(await request(a, 'create', { master: 'short' }), { error: 'length' })
         assert.equal(fs.existsSync(file), false)
-        assert.deepEqual(await request(a, 'create', { master }), { exists: true, items: [] })
-        assert.deepEqual(await request(a, 'create', { master }), { error: 'changed' })
+        assert.deepEqual(await request(a, 'create'), { exists: true, items: [] })
+        assert.deepEqual(await request(a, 'create'), { error: 'changed' })
         assert.deepEqual(await request(a, 'save', { ...entry, site: 'http://vault.example.invalid' }), {
           error: 'site',
         })
@@ -102,26 +124,78 @@ if (process.platform !== 'win32') {
         assert.deepEqual(locked, [a])
         verifyDisk()
         console.log('PASS Windows safeStorage vault creation, validation, redacted lists and encrypted file')
+
+        fs.mkdirSync(legacyDir)
+        const malformed = await legacyBytes([{ ...legacyEntry, password: null }])
+        fs.writeFileSync(legacyFile, malformed)
+        assert.deepEqual(await legacy.request(a, migration), { error: 'format' })
+        assert.ok(fs.readFileSync(legacyFile).equals(malformed))
+        const v1 = await legacyBytes([legacyEntry])
+        fs.writeFileSync(legacyFile, v1)
+        const unchanged = async () => {
+          assert.ok(fs.readFileSync(legacyFile).equals(v1))
+          assert.deepEqual(fs.readdirSync(legacyDir), ['accounts.vault'])
+          assert.deepEqual(await legacy.request(a, { op: 'status' }), lockedStatus)
+          assert.deepEqual(await legacy.request(a, { op: 'reveal', id: legacyEntry.id }), { error: 'locked' })
+        }
+        assert.deepEqual(await legacy.request(a, { op: 'create' }), { error: 'changed' })
+        assert.deepEqual(await legacy.request(a, { op: 'unlock' }), { exists: true, legacy: true })
+        assert.deepEqual(await legacy.request(a, { op: 'unlock', master }), { exists: true, legacy: true })
+        await unchanged()
+        assert.deepEqual(await legacy.request(a, { op: 'migrate' }), { error: 'length' })
+        assert.deepEqual(await legacy.request(a, { op: 'migrate', master: master + '-wrong' }), {
+          error: 'master',
+        })
+        await unchanged()
+        const cancelled = legacy.request(a, migration)
+        legacy.lock(a)
+        assert.deepEqual(await cancelled, { error: 'locked' })
+        await unchanged()
+        // Simulate failure of the final filesystem operation without mocking Windows encryption.
+        const rename = fs.renameSync
+        try {
+          fs.renameSync = (src, dest) => {
+            if (dest === legacyFile) throw new Error('test-only rename failure')
+            return rename(src, dest)
+          }
+          assert.deepEqual(await legacy.request(a, migration), { error: 'write' })
+        } finally {
+          fs.renameSync = rename
+        }
+        await unchanged()
+        assert.equal(verifyList(await legacy.request(a, migration)), legacyEntry.id)
+        assert.deepEqual(await legacy.request(a, { op: 'reveal', id: legacyEntry.id }), { password })
+        legacy.lock()
+        const migrated = fs.readFileSync(legacyFile)
+        assert.ok(!v1.equals(migrated))
+        assert.deepEqual(fs.readdirSync(legacyDir), ['accounts.vault'])
+        for (const value of [master, password, login, site]) assert.equal(migrated.includes(value), false)
+        assert.deepEqual(await legacy.request(a, migration), { error: 'changed' })
+        assert.ok(fs.readFileSync(legacyFile).equals(migrated))
+        console.log('PASS explicit one-time migration, wrong password, cancellation and safe write failure')
       } else {
         assert.equal(phase, 'reopen')
+        assert.equal(verifyList(await legacy.request(a, { op: 'unlock' })), legacyEntry.id)
+        assert.deepEqual(await legacy.request(a, { op: 'reveal', id: legacyEntry.id }), { password })
+        legacy.lock()
+        console.log('PASS migrated entries reopen after restart without a master password')
         const original = verifyDisk()
         assert.deepEqual(await request(a, 'status'), lockedStatus)
-        assert.deepEqual(await request(a, 'unlock', { master: master + '-wrong' }), { error: 'master' })
         assert.equal(vault.owns(a), false)
         assert.deepEqual(await request(a, 'status'), lockedStatus)
-        const id = verifyList(await request(a, 'unlock', { master }))
+        const id = verifyList(await request(a, 'unlock'))
         assert.deepEqual(await request(a, 'reveal', { id }), { password })
         assert.deepEqual(await request(b, 'status'), lockedStatus)
         assert.deepEqual(await request(b, 'reveal', { id }), { error: 'locked' })
         assert.deepEqual(await request(b, 'lock'), lockedStatus)
         assert.equal(vault.owns(a), true)
-        assert.equal(verifyList(await request(b, 'unlock', { master })), id)
+        assert.equal(verifyList(await request(b, 'unlock')), id)
         assert.deepEqual(locked, [a])
         assert.deepEqual(await request(a, 'status'), lockedStatus)
         assert.deepEqual(await request(a, 'reveal', { id }), { error: 'locked' })
         assert.deepEqual(await request(a, 'remove', { id }), { error: 'locked' })
         assert.deepEqual(await request(b, 'reveal', { id }), { password })
-        console.log('PASS real Electron restart, wrong master password and exclusive window ownership')
+        console.log('PASS passwordless opening after real Electron restart and exclusive window ownership')
 
         const otherDir = path.join(dir, 'profile-two')
         const otherFile = path.join(otherDir, 'accounts.vault')
@@ -129,10 +203,10 @@ if (process.platform !== 'win32') {
         const other = new Vault(otherDir, 'two', () => {})
         assert.deepEqual(await other.request(a, { op: 'status' }), { exists: false, items: undefined })
         fs.copyFileSync(file, otherFile)
-        assert.deepEqual(await other.request(a, { op: 'unlock', master }), { error: 'master' })
+        assert.deepEqual(await other.request(a, { op: 'unlock' }), { error: 'format' })
         assert.deepEqual(await other.request(a, { op: 'reveal', id }), { error: 'locked' })
         fs.unlinkSync(otherFile)
-        assert.deepEqual(await other.request(a, { op: 'create', master }), { exists: true, items: [] })
+        assert.deepEqual(await other.request(a, { op: 'create' }), { exists: true, items: [] })
         assert.deepEqual(await other.request(a, { op: 'reveal', id }), { error: 'invalid' })
         other.lock()
         assert.deepEqual(await request(b, 'reveal', { id }), { password })
@@ -141,17 +215,17 @@ if (process.platform !== 'win32') {
         // No sleeps or mocked encryption. Lock before the outstanding Promise can resume.
         const saving = request(b, 'save', { ...entry, id, password: 'discarded-' + marker })
         vault.lock(b)
-        assert.ok(['locked', 'write'].includes((await saving).error))
+        assert.deepEqual(await saving, { error: 'locked' })
         assert.deepEqual(await request(b, 'status'), lockedStatus)
-        const opening = request(a, 'unlock', { master })
-        const overlapping = request(b, 'unlock', { master })
+        const opening = request(a, 'unlock')
+        const overlapping = request(b, 'unlock')
         vault.lock(a)
         assert.deepEqual(await overlapping, { error: 'busy' })
         assert.deepEqual(await opening, { error: 'locked' })
         assert.deepEqual(locked, [a, b, a])
         assert.deepEqual(await request(a, 'reveal', { id }), { error: 'locked' })
         assert.ok(original.equals(verifyDisk()))
-        assert.equal(verifyList(await request(a, 'unlock', { master })), id)
+        assert.equal(verifyList(await request(a, 'unlock')), id)
         assert.deepEqual(await request(a, 'reveal', { id }), { password })
         console.log(
           'PASS lock during saving and authentication, concurrent request rejection, original retained',
@@ -165,22 +239,23 @@ if (process.platform !== 'win32') {
         const invalidVersion = await safeStorage.encryptStringAsync(JSON.stringify({ version: 999 }))
         for (const bytes of [damaged, invalidVersion, Buffer.alloc(8 * 1024 * 1024 + 1)]) {
           fs.writeFileSync(file, bytes)
-          assert.deepEqual(await request(a, 'unlock', { master }), { error: 'format' })
+          assert.deepEqual(await request(a, 'unlock'), { error: 'format' })
           assert.deepEqual(await request(a, 'status'), lockedStatus)
           assert.deepEqual(await request(a, 'reveal', { id }), { error: 'locked' })
-          assert.deepEqual(await request(a, 'create', { master }), { error: 'changed' })
+          assert.deepEqual(await request(a, 'create'), { error: 'changed' })
           assert.ok(fs.readFileSync(file).equals(bytes))
         }
         fs.writeFileSync(file, original)
-        assert.equal(verifyList(await request(a, 'unlock', { master })), id)
+        assert.equal(verifyList(await request(a, 'unlock')), id)
         assert.deepEqual(await request(a, 'remove', { id }), { exists: true, items: [] })
         vault.lock()
-        assert.deepEqual(await request(b, 'unlock', { master }), { exists: true, items: [] })
+        assert.deepEqual(await request(b, 'unlock'), { exists: true, items: [] })
         assert.deepEqual(await request(b, 'reveal', { id }), { error: 'invalid' })
         vault.lock()
         verifyDisk()
         console.log('PASS changed, truncated, wrong-version and oversized files rejected, removal persisted')
       }
+      fs.writeFileSync(path.join(dir, phase + '.passed'), 'ok')
       second.destroy()
       first.destroy()
       app.exit(0)

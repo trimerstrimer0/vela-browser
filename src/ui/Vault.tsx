@@ -18,7 +18,7 @@ type Props = {
   call: (name: string, arg?: unknown) => Promise<any>
 }
 type Item = { id: string; site: string; login: string }
-type Status = { exists: boolean; items?: Item[] }
+type Status = { exists: boolean; legacy?: boolean; items?: Item[] }
 export function Accounts({ t, call }: Props) {
   return (
     <section className="vp-group">
@@ -82,7 +82,6 @@ export function Vault({ t, call, profile }: Props & { profile: string }) {
       'Введите не менее 12 символов без пробелов по краям.',
       'Use at least 12 characters excluding surrounding spaces.',
     ),
-    mismatch: t('Мастер-пароли не совпадают.', 'Master passwords do not match.'),
     master: t('Мастер-пароль не подходит или файл изменён.', 'Incorrect master password or modified file.'),
     windows: t(
       'Защита Windows недоступна. Хранилище не открыто.',
@@ -186,11 +185,11 @@ export function Vault({ t, call, profile }: Props & { profile: string }) {
   }
   function authenticate(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    const form = new FormData(e.currentTarget)
-    e.currentTarget.reset()
-    const master = form.get('master')
-    if (!status?.exists && master !== form.get('repeat')) return setError('mismatch')
-    void request(status?.exists ? 'unlock' : 'create', { master })
+    if (status?.legacy) {
+      const master = new FormData(e.currentTarget).get('master')
+      e.currentTarget.reset()
+      void request('migrate', { master })
+    } else void request(status?.exists ? 'unlock' : 'create')
   }
   function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -227,10 +226,15 @@ export function Vault({ t, call, profile }: Props & { profile: string }) {
                       'Блокируется при уходе с вкладки, смене окна или через 2 минуты бездействия.',
                       'Locks when leaving this tab, switching windows or after 2 minutes of inactivity.',
                     )
-                  : t(
-                      'Пароли защищены мастер-паролем и вашей учётной записью Windows.',
-                      'Passwords are protected by your master password and Windows account.',
-                    )}
+                  : status?.legacy
+                    ? t(
+                        'Для переноса паролей из прежней версии нужно ваше согласие.',
+                        'Moving passwords from the previous version requires your consent.',
+                      )
+                    : t(
+                        'Vela шифрует пароли на этом компьютере с помощью вашей учётной записи Windows.',
+                        'Vela encrypts passwords on this computer using your Windows account.',
+                      )}
               </small>
             </div>
             {items && (
@@ -244,53 +248,50 @@ export function Vault({ t, call, profile }: Props & { profile: string }) {
             <div className="vp-row">{warning || t('Загрузка…', 'Loading…')}</div>
           ) : !items ? (
             <form ref={masterForm} className="vp-form va-master" onSubmit={authenticate} autoComplete="off">
-              <div className="va-fields">
-                <label>
-                  {status.exists
-                    ? t('Мастер-пароль', 'Master password')
-                    : t('Придумайте мастер-пароль', 'Create a master password')}
-                  <input
-                    name="master"
-                    required
-                    autoComplete="off"
-                    maxLength={512}
-                    type="password"
-                    placeholder={t('Минимум 12 символов', 'At least 12 characters')}
-                    disabled={pending}
-                  />
-                </label>
-                {!status.exists && (
+              {status.legacy && (
+                <>
+                  <p>
+                    {t(
+                      'Введите прежний мастер-пароль один раз. После переноса он больше не понадобится. Старые версии Vela не смогут открыть новый файл.',
+                      'Enter your previous master password once. You won’t need it again after migration. Older versions of Vela cannot open the new file.',
+                    )}
+                  </p>
                   <label>
-                    {t('Повторите мастер-пароль', 'Repeat master password')}
+                    {t('Прежний мастер-пароль', 'Previous master password')}
                     <input
-                      name="repeat"
-                      autoComplete="off"
+                      name="master"
                       required
+                      autoComplete="off"
                       maxLength={512}
                       type="password"
                       disabled={pending}
                     />
                   </label>
-                )}
-              </div>
-              {!status.exists && (
-                <p>
-                  {t(
-                    'Запомните мастер-пароль. Если вы его забудете, восстановить записи не получится.',
-                    'Remember your master password. If you forget it, your entries cannot be recovered.',
-                  )}
-                </p>
+                </>
               )}
+              <p className="va-protection">
+                {t(
+                  'Без мастер-пароля любой, кто пользуется вашим разблокированным сеансом Windows, сможет открыть хранилище и увидеть пароли.',
+                  'Without a master password, anyone using your unlocked Windows session can open the vault and view your passwords.',
+                )}
+              </p>
               {warning}
               <div className="vp-actions">
                 <button type="submit" className="vp-primary va-auth" disabled={pending}>
                   <KeyRound size={15} />
                   {pending
-                    ? t('Проверка…', 'Checking…')
-                    : status.exists
-                      ? t('Разблокировать', 'Unlock')
-                      : t('Создать хранилище', 'Create vault')}
+                    ? t('Подождите…', 'Please wait…')
+                    : status.legacy
+                      ? t('Перенести и открыть', 'Migrate and open')
+                      : status.exists
+                        ? t('Открыть хранилище', 'Open vault')
+                        : t('Создать хранилище', 'Create vault')}
                 </button>
+                {status.legacy && (
+                  <button className="vp-btn" type="button" disabled={pending} onClick={locked}>
+                    {cancel}
+                  </button>
+                )}
               </div>
             </form>
           ) : (

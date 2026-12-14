@@ -49,6 +49,15 @@
 .suggestions [role='option']:active {
   transform: none;
 }
+.suggestions .suggest-icon {
+  display: grid;
+  place-items: center;
+  height: 18px;
+  width: 18px;
+  flex: none;
+  font-style: normal;
+  color: var(--text);
+}
 .suggestions span {
   display: flex;
   flex-direction: column;

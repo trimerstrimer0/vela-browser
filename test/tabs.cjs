@@ -122,6 +122,20 @@ if (!process.versions.electron) {
           res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': pdf.length })
           return res.end(pdf)
         }
+        if (req.url === '/redirect-file') {
+          res.writeHead(302, { Location: '/file' })
+          return res.end()
+        }
+        if (req.url === '/post') return res.end('<!doctype html><title>' + req.method + '</title>')
+        if (req.url === '/stream-file') {
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': 'attachment; filename=stream.txt',
+            'Content-Length': 65536,
+          })
+          res.write('x'.repeat(32768))
+          return setTimeout(() => res.end('x'.repeat(32768)), 220)
+        }
         if (req.url === '/file') {
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
@@ -231,6 +245,21 @@ if (!process.versions.electron) {
         mouse.win.webContents.focus()
         await pressSideButton(mouse.win, 2, dir)
         await loaded(mouse, root + '/mouse-1')
+        mouse.layout(null)
+        mouse.win.webContents.focus()
+        mouse.open(root + '/show-focus')
+        await loaded(mouse, root + '/show-focus')
+        mouse.layout({ x: 20, y: 60, width: 900, height: 600 })
+        await until(() => mouse.activeWeb().isFocused(), 'focus when a document becomes visible')
+        mouse.close(active(mouse).id)
+        await until(() => mouse.activeWeb().isFocused(), 'focus after the selected tab closes')
+        mouse.win.webContents.focus()
+        mouse.navigate(root + '/mouse-1')
+        await loaded(mouse, root + '/mouse-1')
+        await until(() => mouse.activeWeb().isFocused(), 'focus after address bar navigation')
+        mouse.win.webContents.focus()
+        mouse.layout({ x: 20, y: 60, width: 901, height: 600 })
+        assert.ok(mouse.win.webContents.isFocused(), 'resize must not steal focus from the omnibox')
         mouse.win.hide()
         mouse.layout(null)
         const shell = []
@@ -343,7 +372,148 @@ if (!process.versions.electron) {
       a.open(root + '/file')
       await until(() => downloaded, 'download')
       await until(() => !active(a).loading, 'download state')
+      await until(() => active(a).url === root + '/art.pdf', 'dismiss attachment without adding a home tab')
       console.log('PASS attachment starts download')
+      const downloads = make('downloads')
+      downloads.navigate(root + '/source')
+      await loaded(downloads, root + '/source')
+      const source = downloads.activeWeb()
+      const initial = active(downloads).id
+      const closedBefore = closed.length
+      let attempts = 0
+      downloads.ses.on('will-download', (event, item) => {
+        const file = path.join(dir, 'attachment-' + ++attempts)
+        item.setSavePath(file)
+      })
+      const events = []
+      downloads.hooks.changed = () => events.push(downloads.snapshot().tabs.length)
+      const run = (script) => source.executeJavaScript(script, true)
+      for (const [step, script, content] of [
+        [
+          1,
+          'window.link = document.createElement("a");link.href="/file";link.target="_blank";link.click()',
+          'data',
+        ],
+        [2, 'window.open("/redirect-file", "_blank");void 0', 'data'],
+        [
+          3,
+          'link.download="from-blob.txt";link.href=URL.createObjectURL(new Blob(["from blob"], {type:"text/plain"}));link.click()',
+          'from blob',
+        ],
+        [
+          4,
+          'link.removeAttribute("download");link.removeAttribute("target");link.href="/file";link.click()',
+          'data',
+        ],
+        [5, 'window.open("/stream-file", "_blank");void 0', 'x'.repeat(65536)],
+      ]) {
+        await run(script)
+        const file = path.join(dir, 'attachment-' + step)
+        await until(
+          () => fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content,
+          'download ' + step,
+        )
+        await until(() => downloads.pending.size === 0, 'transient download child released')
+        assert.equal(attempts, step)
+        assert.equal(downloads.snapshot().tabs.length, 1)
+        assert.equal(downloads.activeWeb(), source)
+        assert.equal(active(downloads).id, initial)
+        assert.equal(source.getURL(), root + '/source')
+        assert.equal(closed.length, closedBefore)
+      }
+      assert.ok(
+        events.every((n) => n === 1),
+        'an attachment must not flash an extra tab',
+      )
+      assert.equal(
+        downloads.win.contentView.children.filter((v) => v.webContents !== downloads.win.webContents).length,
+        1,
+      )
+      await run(
+        'const form = document.createElement("form");form.action="/post";form.method="POST";form.target="_blank";document.body.append(form);form.submit()',
+      )
+      await loaded(downloads, root + '/post')
+      assert.equal(await downloads.activeWeb().executeJavaScript('document.title'), 'POST')
+      assert.equal(downloads.activeWeb().session, downloads.ses)
+      assert.equal(
+        await downloads.activeWeb().executeJavaScript('typeof window.process + typeof window.vela'),
+        'undefinedundefined',
+      )
+      downloads.close(active(downloads).id)
+      const delayedDownload = async (step) => {
+        const file = path.join(dir, 'attachment-' + step)
+        await run('popup.location="/redirect-file";void 0')
+        await until(
+          () => fs.existsSync(file) && fs.readFileSync(file, 'utf8') === 'data',
+          'delayed attachment ' + step,
+        )
+      }
+      await run('window.popup=window.open("about:blank","_blank");void 0')
+      await loaded(downloads, 'about:blank')
+      const emptyPopup = downloads.activeWeb()
+      await delayedDownload(6)
+      await until(
+        () => emptyPopup.isDestroyed() && downloads.activeWeb() === source,
+        'empty popup retired after delayed download',
+      )
+      assert.equal(downloads.snapshot().tabs.length, 1)
+      assert.equal(downloads.snapshot(true).active, initial)
+      await run(
+        'window.popup=window.open("about:blank","_blank");popup.document.write("<title>Document</title><p>Preview</p>");popup.document.close();void 0',
+      )
+      await until(() => downloads.snapshot().tabs.length === 2, 'blank popup visible')
+      assert.equal(active(downloads).url, 'about:blank')
+      assert.equal(await downloads.activeWeb().executeJavaScript('document.body.innerText.trim()'), 'Preview')
+      assert.equal(downloads.snapshot(true).tabs.length, 1)
+      assert.equal(downloads.snapshot(true).active, initial)
+      const preview = downloads.activeWeb()
+      await delayedDownload(7)
+      assert.equal(downloads.activeWeb(), preview, 'populated preview stays open after attachment')
+      assert.equal(await preview.executeJavaScript('document.body.innerText.trim()'), 'Preview')
+      console.log('PASS delayed file in blank popup and preserved document preview')
+      await run('popup.location="/later";void 0')
+      await loaded(downloads, root + '/later')
+      assert.equal(downloads.snapshot(true).tabs.length, 2)
+      await run('popup.close()')
+      await until(() => downloads.snapshot().tabs.length === 1, 'window.close()')
+      await run(
+        'window.blobPage=URL.createObjectURL(new Blob(["Preview"], {type:"text/plain"}));window.open(blobPage,"_blank");void 0',
+      )
+      await until(
+        () => active(downloads).url.startsWith('blob:') && !active(downloads).loading,
+        'same-origin blob preview',
+      )
+      assert.equal(downloads.snapshot(true).tabs.length, 1)
+      assert.equal(await downloads.activeWeb().executeJavaScript('document.body.innerText.trim()'), 'Preview')
+      downloads.close(active(downloads).id)
+      assert.ok(!visits.some((v) => v.url.startsWith('blob:') || v.url === 'about:blank'))
+      assert.ok(!closed.some((v) => v.url.startsWith('blob:') || v.url === 'about:blank'))
+      console.log(
+        'PASS attachments, redirects, blob downloads, native POST and window.open, ephemeral URLs and window.close',
+      )
+      const thisSession = downloads.ses
+      const listenerCount = thisSession.listenerCount('will-download')
+      const secondWindow = make('downloads')
+      assert.equal(
+        thisSession.listenerCount('will-download'),
+        listenerCount,
+        'one shared listener per session',
+      )
+      await run('window.open("/slow", "_blank");void 0')
+      await until(() => downloads.pending.size === 1, 'pending child navigation')
+      const pendingChild = Array.from(downloads.pending.keys())[0].wc
+      assert.equal(downloads.snapshot(true).tabs.length, 1, 'no uncommitted popup in saved session')
+      downloads.destroy()
+      await until(() => pendingChild.isDestroyed(), 'window teardown releases hidden child')
+      assert.equal(thisSession.listenerCount('will-download'), listenerCount)
+      secondWindow.destroy()
+      assert.equal(
+        thisSession.listenerCount('will-download'),
+        listenerCount - 1,
+        'last window releases shared session listener',
+      )
+      console.log('PASS pending child cleanup and shared download listener lifetime')
+
       const prefs = make('prefs'),
         destination = make('prefs', 'en')
       const countSettings = (t) => t.snapshot().tabs.filter((p) => p.internal === 'settings').length

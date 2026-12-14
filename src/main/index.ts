@@ -24,6 +24,7 @@ import { Tabs } from './tabs'
 import { Protection } from './protection'
 import { Extras } from './extras'
 import { checkUpdate } from './update'
+import { isLocalInput, openLocalFile } from './local-files'
 import { resolveInput } from './address'
 import { defaults, engines, type Profile, type State, type SavedWindow, type Settings } from '../shared'
 
@@ -141,6 +142,7 @@ class Space {
       if (parent)
         this.store.set({
           ...parent.store.settings(),
+          compatibilitySites: '',
           aiEnabled: false,
           restore: false,
           wallpaper: 'dusk',
@@ -183,7 +185,7 @@ class Space {
     clearTimeout(this.timer)
     if (!this.priv && !this.released && this.members.size) {
       const prefs = this.store.settings()
-      const data = Array.from(this.members, (w) => w.tabs.snapshot()).map((w) => ({
+      const data = Array.from(this.members, (w) => w.tabs.snapshot(true)).map((w) => ({
         ...w,
         tabs: w.tabs.map(({ id, url, title, pinned, muted, zoom, internal, section }) => ({
           id,
@@ -400,6 +402,8 @@ class Shell {
         'capture',
         'focusAddress',
         'palette',
+        'tabSearch',
+        'settings/storage',
         'findBar',
         'settings/',
         'bookmarks',
@@ -419,12 +423,14 @@ class Shell {
     if (i.type !== 'keyDown' || i.isComposing) return false
     let name = '',
       arg: any
-    const code = i.code.replace(/^Key/, '')
+    const code = (i.code || (i.key.length === 1 ? i.key.toUpperCase() : i.key)).replace(/^Key/, '')
     if (i.control && !i.alt) {
       if (i.shift)
         name =
           (
             {
+              A: 'tabSearch',
+              Delete: 'settings/storage',
               P: 'private',
               N: 'private',
               T: 'reopen',
@@ -441,6 +447,7 @@ class Shell {
           (
             {
               L: 'focusAddress',
+              O: 'openFile',
               T: 'new',
               N: 'newWindow',
               W: 'close',
@@ -468,11 +475,15 @@ class Shell {
     } else if (i.alt && !i.control)
       name =
         (
-          { ArrowLeft: 'back', ArrowRight: 'forward', Home: 'home', F4: 'closeWindow' } as Record<
-            string,
-            string
-          >
+          {
+            D: 'focusAddress',
+            ArrowLeft: 'back',
+            ArrowRight: 'forward',
+            Home: 'home',
+            F4: 'closeWindow',
+          } as Record<string, string>
         )[code] || ''
+    else if (code === 'F6') name = 'focusAddress'
     else if (code === 'F11') name = 'fullscreen'
     else if (code === 'F5') name = 'reload'
     else if (code === 'Escape') {
@@ -504,6 +515,9 @@ class Shell {
       enabled,
       click: () => this.action(cmd),
     })
+    const address = t.activeWeb()?.getURL() || ''
+    const origin = /^https?:\/\//.test(address) ? new URL(address).origin : ''
+    const excepted = !!origin && p.compatibilitySites.split('\n').includes(origin)
     const list: MenuItemConstructorOptions[] =
       mode === 'engine'
         ? Object.keys(engines).map((engine) => ({
@@ -521,6 +535,15 @@ class Shell {
                 enabled: false,
               },
               sep,
+              {
+                label: tr('Режим совместимости для этого сайта', 'Compatibility mode for this site'),
+                enabled: !!origin,
+                type: 'checkbox',
+                checked: excepted,
+                click: () => this.action(excepted ? 'removeCompatibility' : 'enableCompatibility', origin),
+              },
+              sep,
+              { label: tr('Для всех сайтов', 'For all sites'), enabled: false },
               ...(['blockAds', 'blockTrackers', 'blockCookies'] as const).map((k, i) => ({
                 label: [
                   tr('Блокировать рекламу', 'Block ads'),
@@ -548,6 +571,8 @@ class Shell {
                 !!s.library.closed.length,
               ),
               sep,
+              item('Открыть файл…', 'Open file…', 'openFile', 'Ctrl+O'),
+              item('Поиск по вкладкам', 'Search tabs', 'tabSearch', 'Ctrl+Shift+A'),
               item('Быстрые команды', 'Commands', 'palette', 'Ctrl+' + p.commandKey),
               item('Закладки', 'Bookmarks', 'bookmarks', 'Ctrl+Shift+B'),
               item('История', 'History', 'history', 'Ctrl+H'),
@@ -587,6 +612,8 @@ class Shell {
       this.space.importing &&
       [
         'set',
+        'enableCompatibility',
+        'removeCompatibility',
         'permission',
         'reopen',
         'forget',
@@ -638,6 +665,15 @@ class Shell {
         return this.state()
       case 'wallpaper':
         return s.wallpaper
+      case 'focusPage':
+        if (
+          win.isFocused() &&
+          web &&
+          !web.isDestroyed() &&
+          win.contentView.children.some((v) => 'webContents' in v && v.webContents === web && v.getVisible())
+        )
+          web.focus()
+        break
       case 'layout': {
         if (!a) {
           t.layout(null)
@@ -734,10 +770,13 @@ class Shell {
           return []
         return suggestions(s.dir, a, p.suggestions === 'popular').catch(() => [])
       }
+      case 'openFile':
+        return openLocalFile(win, undefined, p.language === 'en')
       case 'search':
       case 'open':
       case 'navigate': {
         const value = string(a)
+        if (name !== 'search' && isLocalInput(value)) return openLocalFile(win, value, p.language === 'en')
         const internal = /^vela:\/\/settings(?:\/([a-z][a-z0-9-]{0,31}))?\/?$/i.exec(value.trim())
         if (internal && name !== 'search') t.openSettings(internal[1]?.toLowerCase())
         else if (name === 'navigate') t.navigate(resolveInput(value, p))
@@ -917,13 +956,64 @@ class Shell {
         lib()
         break
       case 'download':
+        if (a.action === 'preview') {
+          const file = db.getDownload(string(a.id, 128))
+          if (!file?.path || file.state !== 'completed') throw new Error('Файл недоступен.')
+          return openLocalFile(win, file.path, p.language === 'en')
+        }
         s.protection.download(a.id, a.action)
         break
       case 'permission':
         s.protection.permission(a.origin, a.permission, a.allow)
         break
+      case 'enableCompatibility':
+      case 'removeCompatibility': {
+        const origin = string(a, 2048)
+        if (!/^https?:\/\//.test(origin) || new URL(origin).origin !== origin) return
+        const activeOrigin = () => {
+          const url = t.activeWeb()?.getURL() || ''
+          return /^https?:\/\//.test(url) ? new URL(url).origin : ''
+        }
+        const enable = name === 'enableCompatibility'
+        if (enable) {
+          if (activeOrigin() !== origin || !win.isFocused()) return
+          const en = p.language === 'en'
+          const result = await dialog.showMessageBox(win, {
+            type: 'question',
+            title: 'Vela',
+            message: en
+              ? 'Use compatibility mode for ' + origin + '?'
+              : 'Включить режим совместимости для ' + origin + '?',
+            detail: en
+              ? 'Vela will allow third-party cookies, trackers and ads on this site. You can undo this in Privacy settings. The page will reload.'
+              : 'На этом сайте Vela разрешит сторонние cookies, трекеры и рекламу. Исключение можно удалить в разделе «Приватность». Страница обновится.',
+            buttons: en ? ['Cancel', 'Enable'] : ['Отмена', 'Включить'],
+            defaultId: 0,
+            cancelId: 0,
+          })
+          if (
+            result.response !== 1 ||
+            win.isDestroyed() ||
+            s.released ||
+            activeOrigin() !== origin ||
+            web !== t.activeWeb()
+          )
+            return
+        }
+        const sites = new Set(db.settings().compatibilitySites.split('\n').filter(Boolean))
+        if (enable) sites.add(origin)
+        else sites.delete(origin)
+        const compatibilitySites = [...sites].join('\n')
+        if (compatibilitySites.length > 16000) throw new Error('Список исключений заполнен.')
+        db.set({ compatibilitySites })
+        for (const w of s.members) w.refresh()
+        if (activeOrigin() === origin) t.reload()
+        break
+      }
       case 'clear':
-        if (!s.released && Array.isArray(a)) await s.protection.clear(a)
+        if (!s.released && Array.isArray(a)) {
+          await s.protection.clear(a)
+        }
         break
       case 'set': {
         const patch: Partial<Settings> = {}
@@ -931,10 +1021,12 @@ class Shell {
           if (
             !Object.hasOwn(defaults, k) ||
             k === 'downloadDir' ||
+            k === 'compatibilitySites' ||
             typeof v !== typeof defaults[k as keyof Settings]
           )
             continue
           if (typeof v === 'string' && v.length > 16000) throw new Error('Слишком длинное значение.')
+          if (k === 'commandKey' && v !== 'K' && v !== 'E') continue
           if (k === 'suggestions' && !['popular', 'recent', 'off'].includes(String(v))) continue
           if (k === 'engine' && !Object.hasOwn(engines, v as string)) continue
           if (k === 'accent' && !/^#[a-f\d]{6}$/i.test(String(v))) continue

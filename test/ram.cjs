@@ -1,4 +1,4 @@
-// Windows only. Run separately: node test/ram.cjs <path-to-Vela.exe> [both|tabs|home]
+// Windows only. Run separately: node test/ram.cjs <path-to-Vela.exe> [both|tabs|sites|home] [saver]
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -65,7 +65,10 @@ async function measure(tabs) {
   const dir = path.join(temp, 'Profiles', 'default')
   const file = path.join(dir, 'vela.sqlite')
   const loaded = new Set()
-  const server = http.createServer((req, res) => {
+  const separateSites = process.argv[3] === 'sites'
+  const servers = []
+  const urls = []
+  const serve = (req, res) => {
     const ready = /^\/ready\/(\d)$/.exec(req.url)
     if (ready) loaded.add(ready[1])
     const page = /^\/page\/(\d)$/.exec(req.url)
@@ -81,21 +84,35 @@ async function measure(tabs) {
         '<script>window.onload = () => {fetch("/ready/' +
         id +
         '");' +
-        (id === '0' ? 'for(let n=1; n<10; n++) window.open("/page/" + n,"_blank");' : '') +
+        (id === '0'
+          ? 'for(const url of ' + JSON.stringify(urls.slice(1)) + ') window.open(url,"_blank");'
+          : '') +
         '}</script>',
     )
-  })
+  }
   let child, done
   try {
     if (tabs) {
-      server.listen(0, '127.0.0.1')
-      await once(server, 'listening')
-      const url = 'http://127.0.0.1:' + server.address().port + '/page/0'
+      for (let i = 0; i < 10; i++) {
+        const host = '127.0.0.' + (separateSites ? i + 1 : 1)
+        if (i === 0 || separateSites) {
+          const server = http.createServer(serve)
+          servers.push(server)
+          server.listen(0, host)
+          await once(server, 'listening')
+        }
+        urls.push('http://' + host + ':' + servers.at(-1).address().port + '/page/' + i)
+      }
+      const url = urls[0]
       // Restore only the opener. The other nine pages open at runtime.
       fs.mkdirSync(dir, { recursive: true })
       const seed = new DatabaseSync(file)
       try {
         seed.exec('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        if (process.argv[4] === 'saver')
+          seed
+            .prepare('INSERT INTO meta VALUES(?,?)')
+            .run('prefs', JSON.stringify({ sleepMinutes: 5, maxLiveTabs: 3 }))
         seed
           .prepare('INSERT INTO meta VALUES(?,?)')
           .run(
@@ -136,7 +153,14 @@ async function measure(tabs) {
     }
     const start = Date.now()
     console.log(
-      JSON.stringify({ exe, version, pid, scenario: tabs ? 'ten local tabs' : 'home', loaded: loaded.size }),
+      JSON.stringify({
+        exe,
+        version,
+        pid,
+        preset: process.argv[4] || 'default',
+        scenario: separateSites ? 'ten local sites' : tabs ? 'ten local tabs' : 'home',
+        loaded: loaded.size,
+      }),
     )
     for (const seconds of [10, 35]) {
       const result = await sample(pid, start, seconds)
@@ -172,7 +196,7 @@ async function measure(tabs) {
         child.kill()
         await delay(700)
       }
-      server.close()
+      for (const server of servers) server.close()
       fs.rmSync(temp, { force: true, recursive: true, maxRetries: 12, retryDelay: 300 })
     }
   }
@@ -180,9 +204,9 @@ async function measure(tabs) {
 
 async function run() {
   const mode = process.argv[3] || 'both'
-  assert.ok(['both', 'tabs', 'home'].includes(mode), 'Expected both, tabs or home')
+  assert.ok(['both', 'tabs', 'sites', 'home'].includes(mode), 'Expected both, tabs, sites or home')
   if (mode !== 'home') await measure(true)
-  if (mode !== 'tabs') await measure(false)
+  if (mode === 'home' || mode === 'both') await measure(false)
 }
 run().catch((error) => {
   console.error(error)

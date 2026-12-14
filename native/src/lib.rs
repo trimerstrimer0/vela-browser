@@ -1,5 +1,44 @@
 mod address;
 mod memory;
+
+#[napi]
+pub fn is_local_drive(drive: String) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        let [letter, b':', b'\\'] = *drive.as_bytes() else {
+            return false;
+        };
+        if !letter.is_ascii_alphabetic() {
+            return false;
+        }
+        let root = [u16::from(letter), 58, 92, 0];
+        // SAFETY: root is a NUL-terminated UTF-16 drive root valid throughout this call.
+        matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drive;
+        false
+    }
+}
+
+#[test]
+fn rejects_non_drive_roots() {
+    for input in [
+        "",
+        "C:",
+        "1:\\",
+        "C:\\folder",
+        "\\\\server\\share\\",
+        "C:\\0",
+    ] {
+        assert!(!is_local_drive(input.to_owned()));
+    }
+}
 #[napi]
 pub fn resolve_address(
     input: String,

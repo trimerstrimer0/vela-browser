@@ -79,6 +79,10 @@ export const engines: Record<string, string> = {
 }
 export const defaults = {
   theme: 'dark',
+  reducedMotion: false,
+  closeOnDoubleClick: false,
+  showBookmarksBar: false,
+  compatibilitySites: '',
   accent: '#7185ff',
   sidebar: true,
   railTools: true,

@@ -39,6 +39,15 @@
 .vp-settings .va-vault .va-error {
   color: var(--vp-bad);
 }
+.vp-settings .va-master .va-protection {
+  max-width: 72ch;
+  padding-left: 12px;
+  border-left: 2px solid var(--accent);
+  color: var(--text);
+}
+.vp-settings .va-master input[name='master'] {
+  max-width: 370px;
+}
 .vp-settings .va-tools input[type='search'] {
   flex: 1;
   background: var(--bg);

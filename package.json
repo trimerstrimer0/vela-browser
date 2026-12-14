@@ -1,7 +1,7 @@
 {
   "name": "vela",
   "productName": "Vela",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "description": "Vela — персональный браузер для Windows",
   "main": "dist/main.cjs",
@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "start": "npm run build && electron .",
     "test:ram": "node test/ram.cjs",
-    "test": "npm run typecheck && npm run build && cargo test --release --locked --manifest-path native/Cargo.toml && node test/integrity.cjs && node test/address.cjs && node test/storage.cjs && node test/protection.cjs && node test/tabs.cjs && node test/extras.cjs && node test/vault.cjs && node test/update.cjs && node test/shell.cjs",
+    "test": "npm run typecheck && npm run build && cargo test --release --locked --manifest-path native/Cargo.toml && node test/integrity.cjs && node test/address.cjs && node test/storage.cjs && node test/protection.cjs && node test/tabs.cjs && node test/local-files.cjs && node test/extras.cjs && node test/vault.cjs && node test/update.cjs && node test/shell.cjs",
     "dist": "npm run typecheck && npm run build && install-electron && electron-builder --win nsis --x64 --publish never"
   },
   "build": {
