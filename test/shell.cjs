@@ -392,6 +392,102 @@ if (!process.versions.electron) {
     console.log('Home and omnibox suggestions, mouse navigation, Escape, arrow keys and Enter passed.')
     return active
   }
+  async function checkVault(w, id) {
+    const master = 'Fixture only 42!',
+      login = 'demo@example.test',
+      password = 'Demo!? 1234'
+    const field = (name) => '.va-vault input[name="' + name + '"]'
+    const openVault = async () => {
+      await click(w, '.vp-settings nav button[title="Пароли и аккаунты"]')
+      await settingsTab(w, 'passwords', id)
+      await rendered(w, '.va-auth:enabled')
+      w.focus()
+      w.webContents.focus()
+      await until(() => w.isFocused(), 'foreground vault window')
+    }
+    assert.deepEqual(await request(w, 'vault', { op: 'status' }), { error: 'locked' })
+    await openVault()
+    await input(w, field('master'), master)
+    await input(w, field('repeat'), master)
+    await click(w, '.va-auth')
+    await rendered(w, '.va-add')
+    await click(w, '.va-add')
+    await input(w, field('site'), 'https://example.test/path')
+    await input(w, field('login'), login)
+    await input(w, field('password'), password)
+    await click(w, '.va-save')
+    await rendered(w, '.va-reveal')
+    const meta = await request(w, 'vault', { op: 'status' })
+    assert.equal(meta.items.length, 1)
+    assert.equal(meta.items[0].site, 'https://example.test')
+    assert.equal(meta.items[0].login, login)
+    assert.ok(!JSON.stringify(meta).includes(password))
+    for (const secret of [master, login, password])
+      assert.ok(!JSON.stringify(await state(w)).includes(secret))
+    await preview(w, 'vault')
+    await click(w, '.va-reveal')
+    await rendered(w, '.va-secret input')
+    assert.ok(
+      await evaluate(w, 'document.querySelector(".va-secret input").value === ' + JSON.stringify(password)),
+    )
+    await click(w, '.tab', 0)
+    await rendered(w, '.home-page')
+    await absent(w, '.va-vault')
+    await click(w, '.tab', 1)
+    await rendered(w, '.va-auth:enabled')
+    assert.deepEqual(await request(w, 'vault', { op: 'reveal', id: meta.items[0].id }), { error: 'locked' })
+    w.focus()
+    w.webContents.focus()
+    await until(() => w.isFocused(), 'foreground after returning to settings')
+    await input(w, field('master'), master + 'x')
+    await click(w, '.va-auth')
+    await rendered(w, '.va-error')
+    await input(w, field('master'), master)
+    await click(w, '.va-auth')
+    await rendered(w, '.va-edit')
+    await click(w, '.va-edit')
+    await input(w, field('login'), 'second@example.test')
+    await click(w, '.va-save')
+    await rendered(w, '.va-remove')
+    await click(w, '.va-remove')
+    await rendered(w, '.va-confirm')
+    await click(w, '.va-confirm')
+    await absent(w, '.va-entry')
+    assert.deepEqual((await request(w, 'vault', { op: 'status' })).items, [])
+    await click(w, '.va-lock')
+    await rendered(w, '.va-auth:enabled')
+    const { session, shell } = require('electron')
+    const ses = session.fromPartition('persist:vela-default')
+    const systemOpen = shell.openExternal
+    let opened
+    try {
+      shell.openExternal = async (url) => {
+        opened = url
+      }
+      await click(w, '.va-external')
+      await until(
+        () => opened === 'https://myaccount.google.com/',
+        'Google fallback opens only the account URL',
+      )
+      ses.protocol.handle(
+        'https',
+        () => new Response('<title>Account fixture</title>', { headers: { 'Content-Type': 'text/html' } }),
+      )
+      for (const [n, url] of ['https://myaccount.google.com/', 'https://id.yandex.ru/'].entries()) {
+        await rendered(w, '.va-accounts button')
+        await click(w, '.va-accounts button', n)
+        await visiblePage(w, url)
+        await request(w, 'close')
+        await request(w, 'select', id)
+        await rendered(w, '.va-auth')
+      }
+    } finally {
+      shell.openExternal = systemOpen
+      ses.protocol.unhandle('https')
+    }
+    console.log('Account links and external fallback with isolated local responses passed.')
+    console.log('Password vault creation, reveal, tab lock, reauthentication, edit and delete passed.')
+  }
   async function features(w) {
     const { width, height } = screen.getDisplayMatching(w.getBounds()).workAreaSize
     w.setContentSize(Math.min(1392, width), Math.min(900, height))
@@ -405,6 +501,23 @@ if (!process.versions.electron) {
     await click(w, '.vp-settings nav button[title="Профили"]')
     await settingsTab(w, 'profiles', id)
     await importProfiles(w)
+    const yandexHistory = path.join(
+      process.env.LOCALAPPDATA,
+      'Yandex/YandexBrowser/User Data/Profile 2/History',
+    )
+    fs.writeFileSync(yandexHistory, 'incompatible fixture')
+    await click(w, '.vp-import-scan')
+    await rendered(w, '.vp-import input[name="history"]:checked:enabled')
+    await click(w, '.vp-import-run')
+    await until(
+      () =>
+        evaluate(
+          w,
+          'document.querySelector(".vp-import-result")?.textContent.includes("История не импортирована")',
+        ),
+      'partial import warning with no new bookmarks',
+    )
+    await checkVault(w, id)
     // Return to another tab, then open settings again through the home shortcut.
     await click(w, '.tab', 0)
     await rendered(w, '.home-page')
@@ -472,7 +585,15 @@ if (!process.versions.electron) {
     assert.equal(original.tabs[0].url, '')
     assert.equal(original.privateMode, false)
     assert.equal(original.settings.theme, 'dark')
+    await rendered(w, '.quick-tile.yandex')
     await preview(w, 'home')
+    await evaluate(
+      w,
+      'document.querySelector(".quick-tile.yandex").dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,button:2}))',
+    )
+    await absent(w, '.quick-tile.yandex')
+    await request(w, 'set', { showYandex: true })
+    await rendered(w, '.quick-tile.yandex')
     const { dialog } = require('electron')
     const originalOpenDialog = dialog.showOpenDialog
     try {
@@ -538,7 +659,7 @@ if (!process.versions.electron) {
     await preview(w, 'settings')
     const nav = '.vp-settings nav button'
     const sections = await evaluate(w, 'Array.from(document.querySelectorAll("' + nav + '"), b => b.title)')
-    assert.equal(new Set(sections).size, 12)
+    assert.equal(new Set(sections).size, 13)
     for (const [i, label] of sections.entries()) {
       await click(w, nav, i)
       await until(
@@ -667,6 +788,8 @@ if (!process.versions.electron) {
     await rendered(other, '.shell.private .private-hint')
     assert.deepEqual(await request(other, 'suggest', 'github'), [])
     assert.deepEqual(await request(other, 'browserProfiles'), [])
+    await absent(other, '.quick-tile.yandex')
+    assert.deepEqual(await request(other, 'vault', { op: 'status' }), { error: 'locked' })
     const privateView = await submit(other, secret)
     assert.notEqual(view.webContents.session, privateView.webContents.session)
     assert.equal(privateView.webContents.session.isPersistent(), false)
@@ -913,6 +1036,9 @@ if (!process.versions.electron) {
     .whenReady()
     .then(async () => {
       const w = await ready()
+      // Keep real desktop clicks out of the disposable test window. The fixture
+      // delivers its mouse input directly to the intended WebContents.
+      if (phase === 'features') w.setIgnoreMouseEvents(true)
       await { initial, restored, features }[phase](w)
       assert.deepEqual(uiErrors, [], 'Unexpected shell errors')
       fs.writeFileSync(path.join(dir, phase + '.passed'), 'ok')

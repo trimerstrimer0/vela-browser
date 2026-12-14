@@ -8,7 +8,7 @@ import {
   type WebContents,
 } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { blockRequest, site } from './native'
 import type { Download } from '../shared'
@@ -55,6 +55,26 @@ function safeName(raw: string) {
   if (!name || reserved.test(name) || name.startsWith('.')) return 'download' + suffix.slice(0, 16)
   if (name.length < 180) return name
   return name.slice(0, 150) + suffix.slice(0, 16)
+}
+
+// All profiles and private windows share the main process. Chromium may not create
+// the final file until the download finishes, so a directory check alone can race.
+const reservedTargets = new Set<string>()
+function reserveTarget(dir: string, filename: string) {
+  const folder = realpathSync.native(dir)
+  const ext = extname(filename)
+  const stem = basename(filename, ext)
+  for (let i = 0; i <= 10000; i++) {
+    const name = i === 0 ? filename : stem + ' (' + i + ')' + ext
+    const key = join(folder, name).toLowerCase()
+    if (reservedTargets.has(key)) continue
+    const path = join(dir, name)
+    // Treat even dangling links as existing entries, and fail on access errors.
+    if (lstatSync(path, { throwIfNoEntry: false })) continue
+    reservedTargets.add(key)
+    return { path, release: () => reservedTargets.delete(key) }
+  }
+  throw new Error('В папке слишком много одноимённых файлов.')
 }
 
 type Transfer = {
@@ -112,7 +132,8 @@ export class Protection {
     })
     ses.setPermissionRequestHandler((wc, kind, callback, details) => {
       const origin = webOrigin(details.requestingUrl)
-      if (!origin || !Object.hasOwn(permissionNames, kind) || !wc || wc.isDestroyed()) return callback(false)
+      if (!origin || !Object.hasOwn(permissionNames, kind) || !wc || wc.isDestroyed())
+        return callback(false)
       if (origin !== webOrigin(wc.getURL()) && kind !== 'fullscreen') return callback(false)
       const choice = this.allowed(origin, kind)
       if (choice !== undefined) {
@@ -162,7 +183,8 @@ export class Protection {
     wc.once('destroyed', release)
   }
   canSleep(wc: WebContents): boolean {
-    if (this.disposed || wc.isDestroyed() || wc.session !== this.ses || this.mediaGrants.has(wc)) return false
+    if (this.disposed || wc.isDestroyed() || wc.session !== this.ses || this.mediaGrants.has(wc))
+      return false
     for (const owner of this.prompts.values()) if (owner === wc.id) return false
     for (const transfer of this.active.values()) if (transfer.ownerId === wc.id) return false
     return this.store.decision(webOrigin(wc.getURL()), 'media') !== true
@@ -188,29 +210,28 @@ export class Protection {
   private start = (event: Electron.Event, item: DownloadItem, wc?: WebContents) => {
     if (this.disposed) return event.preventDefault()
     const prefs = this.store.settings()
-    const dir = prefs.downloadDir || app.getPath('downloads')
     const name = safeName(item.getFilename())
     const ext = extname(name)
+    let target: ReturnType<typeof reserveTarget> | undefined
     let path = ''
     try {
-      if (!isAbsolute(dir) || !statSync(dir).isDirectory())
+      const dir = prefs.downloadDir || app.getPath('downloads')
+      if (!isAbsolute(dir)) throw new Error('Выберите папку загрузок в настройках.')
+      if (!prefs.downloadDir && !existsSync(dir)) mkdirSync(dir, { recursive: true })
+      if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory())
         throw new Error('Выберите папку загрузок в настройках.')
-      const taken = new Set(Array.from(this.active.values(), (v) => v.row.path.toLowerCase()))
-      let target = join(dir, name)
-      for (let i = 1; existsSync(target) || taken.has(target.toLowerCase()); i++) {
-        target = join(dir, basename(name, ext) + ' (' + i + ')' + ext)
-        if (i > 10000) throw new Error('В папке слишком много одноимённых файлов.')
-      }
-      if (prefs.askDownload || !automatic.test(ext)) {
+      target = reserveTarget(dir, name)
+      if (prefs.askDownloadLocation || !automatic.test(ext)) {
         item.setSaveDialogOptions({
-          defaultPath: target,
+          defaultPath: target.path,
           title: automatic.test(ext) ? 'Сохранить файл' : 'Проверьте источник перед сохранением файла',
         })
       } else {
-        path = target
-        item.setSavePath(target)
+        path = target.path
+        item.setSavePath(path)
       }
     } catch (error) {
+      target?.release()
       event.preventDefault()
       dialog.showErrorBox(
         'Не удалось начать загрузку',
@@ -218,6 +239,7 @@ export class Protection {
       )
       return
     }
+    const release = target.release
     const id = randomUUID()
     const row: Download = {
       id,
@@ -253,6 +275,7 @@ export class Protection {
       refresh(state)
     }
     const detach = () => {
+      release()
       item.off('updated', update)
       item.off('done', done)
     }

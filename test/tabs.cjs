@@ -3,7 +3,8 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
-const { spawnSync } = require('node:child_process')
+const { execFile, spawnSync } = require('node:child_process')
+const { promisify } = require('node:util')
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const until = async (condition, label, timeout = 8000) => {
   const end = Date.now() + timeout
@@ -11,6 +12,25 @@ const until = async (condition, label, timeout = 8000) => {
     if (Date.now() > end) throw new Error('Timeout waiting for ' + label)
     await delay(35)
   }
+}
+
+// Deliver the actual WM_XBUTTONDOWN/UP pair to our test HWND without touching
+// the desktop cursor. SendMessage requires Electron's message loop to keep running.
+async function pressSideButton(win, button, dir) {
+  const handle = win.getNativeWindowHandle()
+  const hwnd = handle.length === 8 ? handle.readBigUInt64LE() : handle.readUInt32LE()
+  const state = button << 16
+  const script = `$ErrorActionPreference = 'Stop'
+Add-Type -Namespace VelaTest -Name Mouse -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SendMessageW(System.IntPtr window, uint message, System.IntPtr w, System.IntPtr l);'
+$window = [IntPtr]${hwnd}
+$point = (180 -shl 16) -bor 120
+[VelaTest.Mouse]::SendMessageW($window, 0x020B, ${state | (button << 5)}, $point)
+[VelaTest.Mouse]::SendMessageW($window, 0x020C, ${state}, $point)`
+  await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    windowsHide: true,
+    timeout: 10000,
+    env: { ...process.env, TEMP: dir, TMP: dir },
+  })
 }
 
 if (!process.versions.electron) {
@@ -165,6 +185,67 @@ if (!process.versions.electron) {
       await checkFind(1, false, true)
       a.stopFind()
       console.log('PASS Chromium navigation, history, isolated renderer, zoom, find')
+      if (process.platform === 'win32') {
+        const mouse = make('mouse')
+        for (const page of [1, 2, 3]) {
+          mouse.navigate(root + '/mouse-' + page)
+          await loaded(mouse, root + '/mouse-' + page)
+        }
+        const web = mouse.activeWeb()
+        const received = [],
+          commits = []
+        await mouse.win.loadURL('data:text/html,<title>Vela</title>')
+        mouse.win.setSkipTaskbar(true)
+        mouse.win.setOpacity(0)
+        mouse.win.show()
+        // Depending on hit-testing Windows dispatches an app command, or the
+        // Chromium view receives the native event. Track the actual history calls.
+        for (const action of ['back', 'forward']) {
+          const navigate = mouse[action].bind(mouse)
+          mouse[action] = () => {
+            received.push(action)
+            navigate()
+          }
+        }
+        web.on('did-navigate', (_, url) => commits.push(url))
+        for (const [button, page] of [
+          [1, 2],
+          [1, 1],
+          [2, 2],
+        ]) {
+          const expected = root + '/mouse-' + page
+          mouse.win.focus()
+          web.focus()
+          await until(() => web.isFocused(), 'focus on the Chromium page')
+          await pressSideButton(mouse.win, button, dir)
+          await loaded(mouse, expected)
+          assert.deepEqual(received.splice(0), [button === 1 ? 'back' : 'forward'])
+          assert.deepEqual(commits.splice(0), [expected], 'a side-button click commits exactly one page')
+          assert.equal(web.navigationHistory.getActiveIndex(), page - 1)
+          assert.equal(active(a).url, root + '/2', 'only the receiving window navigates')
+        }
+        mouse.back()
+        await loaded(mouse, root + '/mouse-1')
+        await pressSideButton(mouse.win, 1, dir)
+        await until(() => !active(mouse).url && active(mouse).forward, 'native back to home')
+        mouse.win.webContents.focus()
+        await pressSideButton(mouse.win, 2, dir)
+        await loaded(mouse, root + '/mouse-1')
+        mouse.win.hide()
+        mouse.layout(null)
+        const shell = []
+        mouse.hooks.shellNavigation = (direction) => shell.push(direction)
+        for (const command of ['browser-backward', 'browser-forward', 'volume-up'])
+          mouse.win.emit('app-command', {}, command)
+        assert.deepEqual(shell, ['back', 'forward'])
+        assert.equal(active(mouse).url, root + '/mouse-1')
+        mouse.destroy()
+        mouse.win.emit('app-command', {}, 'browser-backward')
+        assert.equal(shell.length, 2, 'closing a window detaches its navigation listener')
+        console.log(
+          'PASS native Windows mouse back/forward on focused page, single navigation and window isolation',
+        )
+      }
       await a.activeWeb().executeJavaScript('document.querySelector("#pop").click()', true)
       await until(() => a.snapshot().tabs.length === 2, 'link to new tab')
       const other = a.snapshot().tabs.find((t) => t.id !== primary).id

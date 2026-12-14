@@ -6,6 +6,9 @@ import { Settings } from 'lucide-react'
 import SiteIcon from './SiteIcon'
 export type Translate = (ru: string, en: string) => string
 export const call = window.vela.request
+const yandexHome = 'https://ya.ru/'
+const yandexRoot = /^https?:\/\/(?:www\.)?(?:ya|yandex)\.ru\/?(?:[?#].*)?$/i
+
 export function Home({
   state,
   t,
@@ -33,6 +36,33 @@ export function Home({
     month: 'long',
   })
   const favorites = l.bookmarks.filter((b) => b.favorite)
+  const showYandex = !state.privateMode && p.showYandex && !favorites.some((b) => yandexRoot.test(b.url))
+  function favoriteTile(bookmark?: Bookmark) {
+    const url = bookmark?.url ?? yandexHome
+    const title = bookmark?.title ?? t('Яндекс', 'Yandex')
+    const hint = bookmark ? '' : t(' · Правая кнопка мыши — скрыть', ' · Right-click to hide')
+    return (
+      <button
+        className={bookmark ? 'quick-tile' : 'quick-tile yandex'}
+        key={bookmark?.id ?? 'yandex'}
+        title={title + ' · ' + url + hint}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          if (bookmark) edit(bookmark)
+          else void call('set', { showYandex: false })
+        }}
+        onClick={() => navigate(url)}
+        onAuxClick={(e) => {
+          if (e.button === 1) void call('open', url)
+        }}
+      >
+        <span>
+          <SiteIcon url={url} size={27} />
+        </span>
+        <small>{title}</small>
+      </button>
+    )
+  }
   const wall =
     p.wallpaper === 'custom'
       ? state.wallpaper
@@ -100,26 +130,8 @@ export function Home({
           )}
           {p.showFavorites && (
             <div className="favorites">
-              {favorites.map((b) => (
-                <button
-                  className="quick-tile"
-                  key={b.id}
-                  title={b.title + ' · ' + b.url}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    edit(b)
-                  }}
-                  onClick={() => navigate(b.url)}
-                  onAuxClick={(e) => {
-                    if (e.button === 1) call('open', b.url)
-                  }}
-                >
-                  <span>
-                    <SiteIcon url={b.url} size={27} />
-                  </span>
-                  <small>{b.title}</small>
-                </button>
-              ))}
+              {showYandex && favoriteTile()}
+              {favorites.map(favoriteTile)}
               <button className="quick-tile add" onClick={() => edit(undefined, 'favorite')}>
                 <span>
                   <Plus size={23} />

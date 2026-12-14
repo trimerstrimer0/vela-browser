@@ -132,6 +132,39 @@ async function run() {
       'PASS Chromium fixture via async native import, deduplication, chronological order, updated frequent sites',
     )
 
+    const incomplete = path.join(testDir, 'Google/Chrome/User Data/Profile 987655')
+    fs.mkdirSync(incomplete)
+    const partialUrl = 'https://partial.example/'
+    fs.writeFileSync(
+      path.join(incomplete, 'Bookmarks'),
+      JSON.stringify({
+        roots: {
+          bookmark_bar: {
+            name: 'Бар',
+            children: [{ type: 'url', name: 'Доступная закладка', url: partialUrl }],
+          },
+        },
+      }),
+    )
+    const incompleteHistory = new DatabaseSync(path.join(incomplete, 'History'))
+    try {
+      // A readable SQLite database with a Chromium urls table but no visits table.
+      incompleteHistory.exec('CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT)')
+    } finally {
+      incompleteHistory.close()
+    }
+    const before = legacy.history()
+    for (const bookmarks of [1, 0]) {
+      assert.deepEqual(await legacy.importBrowser('chrome:987655', true, true), {
+        bookmarks,
+        history: 0,
+        historyWarning: 'format',
+      })
+      assert.deepEqual(legacy.history(), before)
+      assert.equal(legacy.data().bookmarks.filter((b) => b.url === partialUrl).length, 1)
+    }
+    console.log('PASS missing visits table preserves bookmarks and reports a warning even on repeat import')
+
     const brokenTitle = 'x'.repeat(255) + '\ud83d'
     const concurrent = legacy.importBrowser('chrome:987654', true, true)
     legacy.visit('https://concurrent.example/', brokenTitle)

@@ -1,0 +1,74 @@
+.vp-settings .va-accounts {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.vp-settings .va-accounts .vp-btn {
+  min-height: 37px;
+  gap: 9px;
+}
+.vp-settings .va-accounts button svg:last-child,
+.vp-settings .va-site svg {
+  color: var(--muted);
+}
+.vp-settings .va-vault .vp-copy {
+  flex: 1;
+}
+.vp-settings .va-head,
+.vp-settings .va-entry .vp-row {
+  gap: 13px;
+}
+.vp-settings .va-symbol {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--vp-soft);
+  color: var(--vp-ink);
+  flex: none;
+}
+.vp-settings .va-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr));
+  gap: 14px;
+}
+.vp-settings .va-vault :is(input, label) {
+  min-width: 0;
+}
+.vp-settings .va-vault .va-error {
+  color: var(--vp-bad);
+}
+.vp-settings .va-tools input[type='search'] {
+  flex: 1;
+  background: var(--bg);
+}
+.vp-settings .va-entry .vp-copy small {
+  user-select: text;
+}
+.vp-settings .va-site {
+  display: inline-flex;
+  gap: 5px;
+  font-weight: 550;
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.vp-settings .va-site:hover {
+  color: var(--vp-ink);
+}
+.vp-settings .va-secret {
+  padding-top: 0;
+}
+.vp-settings .va-secret input {
+  font-family: Consolas, monospace;
+}
+@media (max-width: 890px) {
+  .vp-settings .va-vault .vp-row {
+    flex-wrap: wrap;
+  }
+  .vp-settings .va-vault .vp-copy {
+    flex-basis: 150px;
+  }
+}

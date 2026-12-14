@@ -333,6 +333,10 @@ function Browser({ raw }: { raw: State }) {
       return
     }
     if (modal) return
+    if (fullPage && (name === 'back' || name === 'forward')) {
+      if (name === 'back') reset()
+      return
+    }
     if (name === 'palette') showPalette(true)
     else if (name === 'bookmark') {
       if (!prefs) edit()
@@ -459,6 +463,7 @@ function Browser({ raw }: { raw: State }) {
     )
   if (l.closed.length) commands.push(['reopen', t('Восстановить вкладку', 'Reopen tab'), 'Ctrl Shift T'])
   if (p.aiEnabled) commands.push(['assistant', t('AI-помощник', 'AI assistant')])
+  if (!s.privateMode) commands.push(['settings/passwords', t('Пароли и аккаунты', 'Passwords & accounts')])
   if (!s.privateMode)
     commands.push(['settings/profiles', t('Импорт из другого браузера', 'Import from another browser')])
   if (palette) s.tabs.forEach((b) => commands.push(['tab/' + b.id, b.title, t('Вкладка', 'Tab')]))

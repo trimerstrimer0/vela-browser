@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
-use std::io::{ErrorKind, Read};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use url::Url;
@@ -18,10 +18,100 @@ const BROWSERS: &[(&str, &str, &str)] = &[
 const BOOKMARK_FILES: [&str; 2] = ["Bookmarks", "AccountBookmarks"];
 const MAX_JSON: u64 = 32 * 1024 * 1024;
 const WINDOWS_EPOCH_US: i64 = 11_644_473_600_000_000;
-const BUSY: &str = "Профиль недоступен. Полностью закройте исходный браузер и повторите импорт.";
 const INVALID: &str = "Профиль не найден или изменился. Обновите список профилей.";
 const BAD_BOOKMARKS: &str = "Не удалось прочитать формат закладок исходного браузера.";
 const BAD_HISTORY: &str = "История повреждена или имеет неподдерживаемый формат.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Issue {
+    Busy,
+    Denied,
+    Missing,
+    Changed,
+    Journal,
+    Format,
+    Read,
+    Snapshot,
+}
+impl Issue {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Denied => "denied",
+            Self::Missing => "missing",
+            Self::Changed => "changed",
+            Self::Journal => "journal",
+            Self::Format => "format",
+            Self::Read => "read",
+            Self::Snapshot => "snapshot",
+        }
+    }
+    fn message(self) -> &'static str {
+        match self {
+            Self::Busy => {
+                "Файл истории занят. Полностью закройте исходный браузер и повторите импорт."
+            }
+            Self::Denied => {
+                "Нет доступа к файлам истории. Проверьте права на чтение и расположение профиля."
+            }
+            Self::Missing => "Файл истории не найден. Обновите список профилей.",
+            Self::Changed => {
+                "История изменялась при чтении. Закройте исходный браузер и повторите импорт."
+            }
+            Self::Journal => {
+                "Не удалось подтвердить целостность журнала истории. Откройте и штатно закройте исходный браузер, затем повторите импорт."
+            }
+            Self::Format => BAD_HISTORY,
+            Self::Read => "Ошибка чтения истории. Проверьте доступность диска и повторите импорт.",
+            Self::Snapshot => {
+                "Не удалось создать или прочитать временную копию истории. Проверьте свободное место и права на папку Vela."
+            }
+        }
+    }
+    fn io(e: std::io::Error) -> Self {
+        #[cfg(windows)]
+        if matches!(e.raw_os_error(), Some(32 | 33)) {
+            return Self::Busy;
+        }
+        match e.kind() {
+            ErrorKind::NotFound => Self::Missing,
+            ErrorKind::PermissionDenied => Self::Denied,
+            ErrorKind::UnexpectedEof => Self::Changed,
+            _ => Self::Read,
+        }
+    }
+}
+
+fn profile_error(e: std::io::Error) -> &'static str {
+    match Issue::io(e) {
+        Issue::Denied => "Нет доступа к папке профиля исходного браузера.",
+        Issue::Busy => "Папка профиля занята. Закройте исходный браузер и повторите поиск.",
+        Issue::Missing => INVALID,
+        _ => "Не удалось прочитать список профилей. Проверьте доступность диска.",
+    }
+}
+
+// Open ordinary files only. Never ask for write privileges on source data, or
+// change an existing file's permissions or sharing mode to obtain access.
+fn open_source(path: &Path) -> Result<File, Issue> {
+    let m = fs::symlink_metadata(path).map_err(Issue::io)?;
+    if !plain(&m) || !m.is_file() {
+        return Err(Issue::Denied);
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path).map_err(Issue::io)?;
+    let m = file.metadata().map_err(Issue::io)?;
+    if !plain(&m) || !m.is_file() {
+        return Err(Issue::Denied);
+    }
+    Ok(file)
+}
 
 struct Source {
     id: String,
@@ -47,22 +137,45 @@ fn regular(path: &Path, directory: bool) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|m| plain(&m) && if directory { m.is_dir() } else { m.is_file() })
 }
-fn sources(root: &Path) -> Result<Vec<Source>, String> {
+fn sources(root: &Path, selected: Option<&str>) -> Result<Vec<Source>, String> {
     if !root.is_absolute() || !regular(root, true) {
         return Err(INVALID.into());
     }
     let mut found = Vec::new();
+    let mut unavailable = None;
     'browser: for &(key, browser, relative) in BROWSERS {
+        // One unreadable browser directory must not block a different browser.
+        if selected.is_some_and(|id| id.split_once(':').map(|(b, _)| b) != Some(key)) {
+            continue;
+        }
         let mut base = root.to_path_buf();
         for part in relative.split('/') {
             base.push(part);
-            if !regular(&base, true) {
-                continue 'browser;
+            match fs::symlink_metadata(&base) {
+                Ok(m) if plain(&m) && m.is_dir() => (),
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    unavailable = Some(profile_error(e));
+                    continue 'browser;
+                }
+                _ => continue 'browser,
             }
         }
         let mut children = Vec::new();
-        for entry in fs::read_dir(base).map_err(|_| BUSY)? {
-            let entry = entry.map_err(|_| BUSY)?;
+        let entries = match fs::read_dir(base) {
+            Ok(v) => v,
+            Err(e) => {
+                unavailable = Some(profile_error(e));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(v) => v,
+                Err(e) => {
+                    unavailable = Some(profile_error(e));
+                    continue;
+                }
+            };
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -90,7 +203,9 @@ fn sources(root: &Path) -> Result<Vec<Source>, String> {
                 .filter(|p| regular(p, false))
                 .collect();
             let history = dir.join("History");
-            let history = regular(&history, false).then_some(history);
+            // Re-check a selected history file when opening it. Missing, denied
+            // and redirected files need distinct diagnostics even after a scan.
+            let history = (selected.is_some() || regular(&history, false)).then_some(history);
             if !bookmarks.is_empty() || history.is_some() {
                 let suffix = number.map_or_else(|| "default".into(), |n| n.to_string());
                 children.push((
@@ -108,12 +223,17 @@ fn sources(root: &Path) -> Result<Vec<Source>, String> {
         children.sort_by_key(|(number, _)| *number);
         found.extend(children.into_iter().map(|(_, src)| src));
     }
+    if found.is_empty()
+        && let Some(message) = unavailable
+    {
+        return Err(message.into());
+    }
     Ok(found)
 }
 
 pub fn profiles(root: &Path) -> Result<Value, String> {
     Ok(Value::Array(
-        sources(root)?
+        sources(root, None)?
             .into_iter()
             .map(|s| {
                 json!({
@@ -172,9 +292,18 @@ struct Item {
 }
 fn read_bookmarks(path: &Path) -> Result<Bookmarks, String> {
     let mut buf = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(MAX_JSON + 1).read_to_end(&mut buf))
-        .map_err(|_| BUSY)?;
+    open_source(path)
+        .and_then(|f| {
+            f.take(MAX_JSON + 1)
+                .read_to_end(&mut buf)
+                .map_err(Issue::io)
+        })
+        .map_err(|e| match e {
+            Issue::Busy => "Файл закладок занят. Закройте исходный браузер и повторите импорт.",
+            Issue::Denied => "Нет доступа к файлу закладок. Проверьте права на чтение.",
+            Issue::Missing => "Файл закладок не найден. Обновите список профилей.",
+            _ => "Не удалось прочитать файл закладок. Проверьте доступность диска.",
+        })?;
     if buf.len() as u64 > MAX_JSON {
         return Err("Файл закладок превышает 32 МБ.".into());
     }
@@ -218,56 +347,241 @@ fn write_bookmarks(db: &Connection, tree: &Bookmarks) -> Result<usize, String> {
                 folder.execute([&path]).map_err(target_error)?;
             }
             stack.extend(children.iter().rev().map(|c| (c, path.clone())));
-        } else if item.kind == "url" {
-            if let Some((url, title)) = item.url.as_deref().and_then(|u| web(u, &item.name)) {
-                count += link
-                    .execute(params![url.as_str(), title, parent])
-                    .map_err(target_error)?;
-            }
+        } else if item.kind == "url"
+            && let Some((url, title)) = item.url.as_deref().and_then(|u| web(u, &item.name))
+        {
+            count += link
+                .execute(params![url.as_str(), title, parent])
+                .map_err(target_error)?;
         }
     }
     Ok(count)
 }
 
-fn source_error(e: rusqlite::Error) -> String {
+// Snapshot only regular files which Windows already permits this user to read.
+// SQLite never opens the original profile, so it cannot recover a hot journal,
+// write a read mark to -shm or create sidecars in a read-only folder. Reading
+// this way also works for an idle Chromium connection in exclusive SQLite mode.
+type SourceResult<T> = Result<T, Issue>;
+fn optional(path: &Path) -> SourceResult<Option<File>> {
+    match open_source(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(Issue::Missing) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn check_rollback(file: &Path) -> SourceResult<()> {
+    let Some(mut journal) = optional(&file.with_file_name("History-journal"))? else {
+        return Ok(());
+    };
+    let size = journal.metadata().map_err(Issue::io)?.len();
+    if size == 0 {
+        return Ok(());
+    }
+    // PERSIST mode leaves a zeroed header after a commit. A live or hot rollback
+    // journal may refer to an external super-journal. Never attempt to replay it.
+    let mut header = [0_u8; 28];
+    if size < header.len() as u64 {
+        return Err(Issue::Journal);
+    }
+    journal.read_exact(&mut header).map_err(Issue::io)?;
+    if header.iter().any(|byte| *byte != 0) {
+        return Err(Issue::Journal);
+    }
+    Ok(())
+}
+
+// Bound the copy to its initial size, then re-open the originals and compare
+// bytes. Timestamps alone can be stale while Chromium has the file open.
+fn copy_exact(mut source: File, target: &Path) -> SourceResult<()> {
+    let size = source.metadata().map_err(Issue::io)?.len();
+    let mut out = File::create_new(target).map_err(|_| Issue::Snapshot)?;
+    let mut left = size;
+    let mut buf = vec![0u8; 128 * 1024];
+    while left > 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        source.read_exact(&mut buf[..n]).map_err(Issue::io)?;
+        out.write_all(&buf[..n]).map_err(|_| Issue::Snapshot)?;
+        left -= n as u64;
+    }
+    if source.metadata().map_err(Issue::io)?.len() != size {
+        return Err(Issue::Changed);
+    }
+    Ok(())
+}
+fn compare(mut original: File, copy: &Path) -> SourceResult<()> {
+    let mut saved = File::open(copy).map_err(|_| Issue::Snapshot)?;
+    let expected = saved.metadata().map_err(|_| Issue::Snapshot)?.len();
+    let mut left = expected;
+    if original.metadata().map_err(Issue::io)?.len() != left {
+        return Err(Issue::Changed);
+    }
+    let mut a = vec![0u8; 128 * 1024];
+    let mut b = vec![0u8; a.len()];
+    while left > 0 {
+        let n = left.min(a.len() as u64) as usize;
+        original.read_exact(&mut a[..n]).map_err(Issue::io)?;
+        saved.read_exact(&mut b[..n]).map_err(|_| Issue::Snapshot)?;
+        if a[..n] != b[..n] {
+            return Err(Issue::Changed);
+        }
+        left -= n as u64;
+    }
+    if original.metadata().map_err(Issue::io)?.len() != expected {
+        return Err(Issue::Changed);
+    }
+    Ok(())
+}
+fn snapshot(file: &Path, dir: &Path) -> SourceResult<tempfile::TempDir> {
+    let temp = tempfile::Builder::new()
+        .prefix(".history-")
+        .tempdir_in(dir)
+        .map_err(|_| Issue::Snapshot)?;
+    let saved = temp.path().join("History");
+    let wal = file.with_file_name("History-wal");
+    let saved_wal = temp.path().join("History-wal");
+    check_rollback(file)?;
+    copy_exact(open_source(file)?, &saved)?;
+    let has_wal = if let Some(log) = optional(&wal)? {
+        copy_exact(log, &saved_wal)?;
+        true
+    } else {
+        false
+    };
+    check_rollback(file)?;
+    compare(open_source(file)?, &saved)?;
+    match (has_wal, optional(&wal)?) {
+        (true, Some(log)) => compare(log, &saved_wal)?,
+        (false, None) => (),
+        _ => return Err(Issue::Changed),
+    }
+    check_rollback(file)?;
+    Ok(temp)
+}
+
+// Ask SQLite to recover the WAL index itself. It can silently ignore damaged
+// frames, so also require it to reach the last commit in this WAL generation.
+// A checkpoint may leave old frames with different salts beyond the valid tail.
+fn last_commit(path: &Path) -> SourceResult<Option<u64>> {
+    let Some(file) = optional(path)? else {
+        return Ok(None);
+    };
+    let len = file.metadata().map_err(|_| Issue::Snapshot)?.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut reader = BufReader::with_capacity(128 * 1024, file);
+    let mut hdr = [0u8; 32];
+    if len < 32 {
+        return Err(Issue::Journal);
+    }
+    reader.read_exact(&mut hdr).map_err(|_| Issue::Snapshot)?;
+    let word = |offset: usize| u32::from_be_bytes(hdr[offset..offset + 4].try_into().unwrap());
+    let size = word(8);
+    if !matches!(word(0), 0x377f0682 | 0x377f0683)
+        || word(4) != 3007000
+        || !(512..=65_536).contains(&size)
+        || !size.is_power_of_two()
+    {
+        return Err(Issue::Journal);
+    }
+    let stride = u64::from(size) + 24;
+    if !(len - 32).is_multiple_of(stride) {
+        return Err(Issue::Journal);
+    }
+    let mut end = 0;
+    let mut old_tail = false;
+    for i in 1..=(len - 32) / stride {
+        let mut frame = [0u8; 24];
+        reader.read_exact(&mut frame).map_err(|_| Issue::Snapshot)?;
+        if frame[8..16] != hdr[16..24] {
+            // A stale tail is normal after a checkpoint, but a mismatched
+            // frame in a committed sequence or an ambiguous first frame isn't.
+            if i == 1 {
+                return Err(Issue::Journal);
+            }
+            old_tail = true;
+        } else if old_tail {
+            return Err(Issue::Journal);
+        } else if frame[4..8] != [0; 4] {
+            end = i;
+        }
+        reader
+            .seek_relative(i64::from(size))
+            .map_err(|_| Issue::Snapshot)?;
+    }
+    Ok(Some(end))
+}
+struct History {
+    // Drop the connection before the directory so Windows can delete all files.
+    source: Connection,
+    _temp: tempfile::TempDir,
+}
+fn sqlite_issue(e: rusqlite::Error) -> Issue {
     match e.sqlite_error_code() {
         Some(
-            ErrorCode::DatabaseBusy
-            | ErrorCode::DatabaseLocked
-            | ErrorCode::CannotOpen
+            ErrorCode::CannotOpen
             | ErrorCode::SystemIoFailure
             | ErrorCode::ReadOnly
-            | ErrorCode::PermissionDenied,
-        ) => BUSY,
-        _ => BAD_HISTORY,
+            | ErrorCode::PermissionDenied
+            | ErrorCode::DiskFull,
+        ) => Issue::Snapshot,
+        _ => Issue::Format,
     }
-    .into()
 }
-fn write_history(db: &Connection, file: &Path) -> Result<usize, String> {
-    // SQLite can consult adjacent journals. Don't follow links through these names either.
-    for name in ["History-wal", "History-shm", "History-journal"] {
-        match fs::symlink_metadata(file.with_file_name(name)) {
-            Ok(m) if m.is_file() && plain(&m) => (),
-            Err(e) if e.kind() == ErrorKind::NotFound => (),
-            _ => return Err(BUSY.into()),
+fn read_history(file: &Path, dir: &Path) -> SourceResult<History> {
+    let temp = snapshot(file, dir)?;
+    let last = last_commit(&temp.path().join("History-wal"))?;
+    // The local copy is writable solely so SQLite can re-create its own -shm.
+    let source = Connection::open_with_flags(
+        temp.path().join("History"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sqlite_issue)?;
+    source
+        .execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")
+        .map_err(sqlite_issue)?;
+    if let Some(expected) = last {
+        let frames: i64 = source
+            .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |r| r.get(1))
+            .map_err(|_| Issue::Journal)?;
+        if i64::try_from(expected) != Ok(frames) {
+            return Err(Issue::Journal);
         }
     }
-    let source = Connection::open_with_flags(
-        file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(source_error)?;
-    source
-        .busy_timeout(Duration::from_millis(750))
-        .map_err(source_error)?;
-    source
-        .execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
-        .map_err(source_error)?;
-    // Only the two ordinary tables used by Chromium. No URLs are opened or sent over the network.
-    let tables: i64 = source.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('visits','urls') AND sql NOT LIKE 'CREATE VIRTUAL%'", [], |row| row.get(0)).map_err(source_error)?;
-    if tables != 2 {
-        return Err(BAD_HISTORY.into());
+    let valid: String = source
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(sqlite_issue)?;
+    if valid != "ok" {
+        return Err(Issue::Format);
     }
+    for name in ["visits", "urls"] {
+        let query = format!("PRAGMA main.table_list('{name}')");
+        let ordinary = source
+            .query_row(&query, [], |row| {
+                Ok(row.get::<_, String>(1)? == name && row.get::<_, String>(2)? == "table")
+            })
+            .map_err(sqlite_issue)?;
+        if !ordinary {
+            return Err(Issue::Format);
+        }
+    }
+    Ok(History {
+        source,
+        _temp: temp,
+    })
+}
+
+// Source failures may fall back to bookmarks. Destination failures must abort
+// the whole transaction instead of being misreported as a skipped source.
+enum ImportError {
+    History(Issue),
+    Vela(String),
+}
+fn source_error(e: rusqlite::Error) -> ImportError {
+    ImportError::History(sqlite_issue(e))
+}
+fn write_history(db: &Connection, source: &Connection) -> Result<usize, ImportError> {
     let mut select = source
         .prepare(
             "SELECT u.url, substr(COALESCE(u.title,''),1,1024), v.visit_time
@@ -282,7 +596,7 @@ fn write_history(db: &Connection, file: &Path) -> Result<usize, String> {
             "INSERT INTO visits(url,title,time,host,search)
         SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS (SELECT 1 FROM visits WHERE time=?3 AND url=?1)",
         )
-        .map_err(target_error)?;
+        .map_err(|e| ImportError::Vela(target_error(e)))?;
     let mut count = 0;
     while let Some(row) = rows.next().map_err(source_error)? {
         let raw: String = row.get(0).map_err(source_error)?;
@@ -298,7 +612,7 @@ fn write_history(db: &Connection, file: &Path) -> Result<usize, String> {
         let search = format!("{title} {url}").to_lowercase();
         count += insert
             .execute(params![url.as_str(), title, ms, url.host_str(), search])
-            .map_err(target_error)?;
+            .map_err(|e| ImportError::Vela(target_error(e)))?;
     }
     Ok(count)
 }
@@ -314,13 +628,20 @@ pub fn import(
         return Err("Выберите закладки или историю.".into());
     }
     // Resolve afresh and compare opaque IDs. The supplied profile never forms part of a path.
-    let src = sources(root)?
+    let src = sources(root, Some(profile))?
         .into_iter()
         .find(|s| s.id == profile)
         .ok_or(INVALID)?;
-    if (bookmarks && src.bookmarks.is_empty()) || (history && src.history.is_none()) {
+    if bookmarks && src.bookmarks.is_empty() {
         return Err(INVALID.into());
     }
+    // Finish all potentially slow source I/O before acquiring the writer lock.
+    let snapshot = history.then(|| {
+        src.history
+            .as_deref()
+            .ok_or(Issue::Missing)
+            .and_then(|file| read_history(file, Path::new(dir)))
+    });
     let mut dest = Connection::open_with_flags(
         Path::new(dir).join("vela.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -330,7 +651,7 @@ pub fn import(
         .map_err(target_error)?;
     dest.execute_batch("PRAGMA trusted_schema=OFF;")
         .map_err(target_error)?;
-    let tx = dest
+    let mut tx = dest
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(target_error)?;
     let mut links = 0;
@@ -339,13 +660,33 @@ pub fn import(
             links += write_bookmarks(&tx, &read_bookmarks(path)?)?;
         }
     }
-    let visits = if history {
-        write_history(&tx, src.history.as_deref().ok_or(INVALID)?)?
-    } else {
-        0
+    let status = match snapshot {
+        Some(Ok(snapshot)) => {
+            let changes = tx.savepoint().map_err(target_error)?;
+            match write_history(&changes, &snapshot.source) {
+                Ok(visits) => {
+                    changes.commit().map_err(target_error)?;
+                    Ok(visits)
+                }
+                Err(ImportError::History(reason)) => {
+                    changes.finish().map_err(target_error)?;
+                    Err(reason)
+                }
+                Err(ImportError::Vela(message)) => return Err(message),
+            }
+        }
+        Some(Err(reason)) => Err(reason),
+        None => Ok(0),
+    };
+    let result = match status {
+        Ok(visits) => json!({"bookmarks": links, "history": visits}),
+        Err(reason) if bookmarks => {
+            json!({"bookmarks": links, "history": 0, "historyWarning": reason.code()})
+        }
+        Err(reason) => return Err(reason.message().into()),
     };
     tx.commit().map_err(target_error)?;
-    Ok(json!({"bookmarks": links, "history": visits}))
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -499,34 +840,196 @@ mod tests {
             .query_map([], |r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
         assert_eq!(visits, [1_700_000_000_234, 1_700_000_001_234]);
     }
+    fn assert_clean(dir: &str) {
+        assert!(!fs::read_dir(dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".history-")
+        }));
+    }
     #[test]
-    fn locked_or_malformed_source_leaves_no_partial_import() {
+    fn reads_idle_exclusive_chrome_and_read_only_yandex_without_changing_source() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let (dest, _) = destination(root);
+        let dir = profile(root, 0, "Default");
+        let db = history(&dir);
+        db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let before = fs::read(dir.join("History")).unwrap();
+        assert_eq!(
+            import(root, &dest, "chrome:default", false, true).unwrap(),
+            json!({"bookmarks":0,"history":3})
+        );
+        assert_eq!(before, fs::read(dir.join("History")).unwrap());
+        db.execute_batch("ROLLBACK").unwrap();
+        let dir = profile(root, 1, "Default");
+        drop(history(&dir));
+        let path = dir.join("History");
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let result = import(root, &dest, "yandex:default", false, true);
+        let still_readonly = fs::metadata(&path).unwrap().permissions().readonly();
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(still_readonly);
+        assert_eq!(result.unwrap(), json!({"bookmarks":0,"history":0}));
+        assert_clean(&dest);
+    }
+    #[test]
+    fn imports_committed_wal_without_copying_or_updating_the_source_index() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = profile(root, 1, "Profile 4");
+        let source = history(&dir);
+        source
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            INSERT INTO visits(url,visit_time) VALUES(1,13344473611234000);
+            BEGIN IMMEDIATE; INSERT INTO visits(url,visit_time) VALUES(1,13344473612234000);",
+            )
+            .unwrap();
+        let copy = profile(root, 0, "Default");
+        let files = ["History", "History-wal"];
+        let shm = dir.join("History-shm");
+        let modified = fs::metadata(&shm).unwrap().modified().unwrap();
+        let before = files.map(|name| fs::read(dir.join(name)).unwrap());
+        for name in &files {
+            fs::copy(dir.join(name), copy.join(name)).unwrap();
+        }
+        let (dest, db) = destination(root);
+        assert_eq!(
+            import(root, &dest, "yandex:4", false, true).unwrap(),
+            json!({"bookmarks":0,"history":4})
+        );
+        assert_eq!(before, files.map(|name| fs::read(dir.join(name)).unwrap()));
+        assert_eq!(modified, fs::metadata(shm).unwrap().modified().unwrap());
+        assert_eq!(
+            db.query_row("SELECT MAX(time) FROM visits", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1_700_000_011_234
+        );
+        db.execute_batch("DELETE FROM visits").unwrap();
+        assert_eq!(
+            import(root, &dest, "chrome:default", false, true).unwrap(),
+            json!({"bookmarks":0,"history":4})
+        );
+        assert!(!copy.join("History-shm").exists());
+        let mut wal = fs::read(copy.join("History-wal")).unwrap();
+        *wal.last_mut().unwrap() ^= 1;
+        fs::write(copy.join("History-wal"), &wal).unwrap();
+        assert_eq!(
+            import(root, &dest, "chrome:default", false, true).unwrap_err(),
+            Issue::Journal.message()
+        );
+        wal.pop();
+        fs::write(copy.join("History-wal"), &wal).unwrap();
+        assert_eq!(
+            import(root, &dest, "chrome:default", false, true).unwrap_err(),
+            Issue::Journal.message()
+        );
+        assert_clean(&dest);
+    }
+    #[test]
+    fn handles_wal_reset_after_checkpoint_and_rejects_unstable_copies() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = profile(root, 1, "Profile 5");
+        let source = history(&dir);
+        source
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            INSERT INTO visits(url,visit_time) VALUES(1,13344473611234000);
+            INSERT INTO visits(url,visit_time) VALUES(1,13344473612234000);
+            PRAGMA wal_checkpoint(RESTART);
+            INSERT INTO visits(url,visit_time) VALUES(1,13344473613234000);",
+            )
+            .unwrap();
+        let (dest, _) = destination(root);
+        assert_eq!(
+            import(root, &dest, "yandex:5", false, true).unwrap(),
+            json!({"bookmarks":0,"history":6})
+        );
+        let wal = dir.join("History-wal");
+        let copied = root.join("test-wal");
+        copy_exact(open_source(&wal).unwrap(), &copied).unwrap();
+        source
+            .execute_batch("INSERT INTO visits(url,visit_time) VALUES(1,13344473614234000);")
+            .unwrap();
+        assert_eq!(
+            compare(open_source(&wal).unwrap(), &copied),
+            Err(Issue::Changed)
+        );
+        assert_clean(&dest);
+    }
+    #[test]
+    fn rollback_journal_only_blocks_history_and_allows_idempotent_retry() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         let dir = profile(root, 2, "Default");
         bookmarks(&dir);
         let source = history(&dir);
         let (dest, db) = destination(root);
-        source.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        source
+            .execute_batch("PRAGMA journal_mode=PERSIST; BEGIN EXCLUSIVE; DELETE FROM visits;")
+            .unwrap();
+        let journal = dir.join("History-journal");
+        let before = fs::read(&journal).unwrap();
         assert_eq!(
-            import(root, &dest, "edge:default", true, true).unwrap_err(),
-            BUSY
+            import(root, &dest, "edge:default", true, true).unwrap(),
+            json!({"bookmarks":2,"history":0,"historyWarning":"journal"})
         );
-        source.execute_batch("ROLLBACK; DROP TABLE visits").unwrap();
         assert_eq!(
-            import(root, &dest, "edge:default", true, true).unwrap_err(),
+            import(root, &dest, "edge:default", false, true).unwrap_err(),
+            Issue::Journal.message()
+        );
+        assert_eq!(before, fs::read(&journal).unwrap());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM visits", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        source.execute_batch("ROLLBACK;").unwrap();
+        drop(source);
+        assert_eq!(
+            import(root, &dest, "edge:default", true, true).unwrap(),
+            json!({"bookmarks":0,"history":3})
+        );
+        assert_clean(&dest);
+    }
+    #[test]
+    fn malformed_missing_or_denied_history_preserves_bookmarks() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = profile(root, 2, "Default");
+        bookmarks(&dir);
+        let source = history(&dir);
+        let (dest, db) = destination(root);
+        source.execute_batch("DROP TABLE visits").unwrap();
+        drop(source);
+        assert_eq!(
+            import(root, &dest, "edge:default", false, true).unwrap_err(),
             BAD_HISTORY
         );
-        let n: i64 = db
-            .query_row(
-                "SELECT (SELECT count(*) FROM folders) + (SELECT count(*) FROM bookmarks)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n, 0);
         assert_eq!(
-            import(root, &dest, "edge:default", true, false).unwrap()["bookmarks"],
+            import(root, &dest, "edge:default", true, true).unwrap(),
+            json!({"bookmarks":2,"history":0,"historyWarning":"format"})
+        );
+        fs::create_dir(dir.join("History-wal")).unwrap();
+        assert_eq!(
+            import(root, &dest, "edge:default", true, true).unwrap(),
+            json!({"bookmarks":0,"history":0,"historyWarning":"denied"})
+        );
+        fs::remove_file(dir.join("History")).unwrap();
+        assert_eq!(
+            import(root, &dest, "edge:default", true, true).unwrap(),
+            json!({"bookmarks":0,"history":0,"historyWarning":"missing"})
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM bookmarks", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
             2
         );
         fs::write(dir.join("Bookmarks"), b"{").unwrap();
@@ -534,6 +1037,73 @@ mod tests {
             import(root, &dest, "edge:default", true, false).unwrap_err(),
             BAD_BOOKMARKS
         );
+        assert_clean(&dest);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_share_denial_never_bypassed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = profile(root, 0, "Default");
+        bookmarks(&dir);
+        drop(history(&dir));
+        let (dest, _) = destination(root);
+        let _lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("History"))
+            .unwrap();
+        assert_eq!(
+            import(root, &dest, "chrome:default", true, true).unwrap(),
+            json!({"bookmarks":2,"history":0,"historyWarning":"busy"})
+        );
+        assert_eq!(
+            import(root, &dest, "chrome:default", false, true).unwrap_err(),
+            Issue::Busy.message()
+        );
+        assert_clean(&dest);
+    }
+    #[test]
+    fn malformed_late_row_rolls_back_only_history_but_destination_errors_abort_everything() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = profile(root, 0, "Default");
+        bookmarks(&dir);
+        let source = history(&dir);
+        source
+            .execute_batch(
+                "UPDATE urls SET title=cast(x'ff' AS text) WHERE id=3;
+        INSERT INTO visits(url,visit_time) VALUES(3,13344474001234000);",
+            )
+            .unwrap();
+        let (dest, db) = destination(root);
+        assert_eq!(
+            import(root, &dest, "chrome:default", true, true).unwrap(),
+            json!({"bookmarks":2,"history":0,"historyWarning":"format"})
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM visits", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute_batch("DELETE FROM bookmarks; DELETE FROM folders; DROP TABLE visits;")
+            .unwrap();
+        assert!(
+            import(root, &dest, "chrome:default", true, true)
+                .unwrap_err()
+                .contains("Vela")
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT (SELECT count(*) FROM bookmarks) + (SELECT count(*) FROM folders)",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_clean(&dest);
     }
     #[test]
     fn only_selected_data_is_read_and_web_addresses_are_normalized() {

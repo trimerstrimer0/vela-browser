@@ -22,9 +22,26 @@ try {
   assert.equal(go('http://example.com/a', { ...p, alwaysHttps: true }), 'https://example.com/a')
   assert.equal(go('http://127.0.0.1:9480/', { ...p, alwaysHttps: true }), 'http://127.0.0.1:9480/')
   for (const [engine, tmpl] of Object.entries(engines))
-    assert.equal(go('привет & мир', { ...p, engine }), tmpl.replace('%s', encodeURIComponent('привет & мир')))
+    assert.equal(
+      go('привет & мир', { ...p, engine }),
+      tmpl.replace('%s', encodeURIComponent('привет & мир')),
+    )
   assert.equal(go('GH a&b', p), 'https://github.com/search?q=a%26b')
-  assert.equal(go('x abc', { ...p, shortcuts: 'x https://example.org/?q=%s' }), 'https://example.org/?q=abc')
+  for (const engine of Object.keys(engines))
+    assert.equal(
+      go(' YA   рыба & 100% ', { ...p, engine, shortcuts: '' }),
+      engines.Яндекс.replace('%s', encodeURIComponent('рыба & 100%')),
+    )
+  assert.equal(
+    go('ya x', { ...p, shortcuts: 'YA https://example.org/find?q=%s' }),
+    'https://example.org/find?q=x',
+  )
+  assert.equal(go('ya', p), engines.Google.replace('%s', 'ya'))
+  assert.equal(go('ya cats', p, true), engines.Google.replace('%s', 'ya%20cats'))
+  assert.equal(
+    go('x abc', { ...p, shortcuts: 'x https://example.org/?q=%s' }),
+    'https://example.org/?q=abc',
+  )
   assert.equal(go('example.com', p, true), engines.Google.replace('%s', 'example.com'))
   assert.equal(go('', p), '')
   assert.equal(go('\ufeff\u00a0\t \r\n', p), '')

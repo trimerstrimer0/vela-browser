@@ -55,7 +55,16 @@ export default function SiteIcon({ url, size = 18 }: { url: string; size?: numbe
         />
       </svg>
     )
-  if (host === 'yandex.ru') return <b style={{ color: '#ff483c', fontSize: size }}>Я</b>
+  if (/^(?:www\.)?(?:ya|yandex)\.ru$/.test(host))
+    return (
+      <svg width={size} height={size} viewBox="0 0 28 28" aria-hidden>
+        <circle cx="14" cy="14" r="14" fill="#fc3f1d" />
+        <path
+          fill="white"
+          d="M19 5.5h-4.5C10 5.5 7.8 7.8 7.8 11.2c0 2.7 1.3 4.3 3.5 5.7l-3.9 5.6h3.4l4.3-6.6-1.6-1.1c-1.8-1.2-2.7-2.1-2.7-3.8 0-2 1.3-3.1 3.7-3.1H16v14.6h3z"
+        />
+      </svg>
+    )
   if (host === 'www.bing.com') return <b style={{ color: '#3cbdc2', fontSize: size }}>b</b>
   const key = Object.keys(map).find((k) => host === k || host.endsWith('.' + k))
   if (!key) return <Globe2 size={size} strokeWidth={1.65} />

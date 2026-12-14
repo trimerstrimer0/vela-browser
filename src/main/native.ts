@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import type { Suggestion, BrowserProfile } from '../shared'
+import type { Suggestion, BrowserProfile, ImportResult } from '../shared'
 
 // Main process only. Production and isolated test bundles resolve the same binary.
 const core = require(join(__dirname, '..', 'dist', 'vela.node'))
@@ -34,7 +34,7 @@ export async function importBrowser(
   profile: string,
   bookmarks: boolean,
   history: boolean,
-): Promise<{ bookmarks: number; history: number }> {
+): Promise<ImportResult> {
   return JSON.parse(await core.importBrowser(dir, profile, bookmarks, history))
 }
 export async function browserProfiles(): Promise<BrowserProfile[]> {

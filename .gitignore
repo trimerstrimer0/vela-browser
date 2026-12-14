@@ -4,6 +4,8 @@ release/
 .*-test-*/
 *.pem
 *.dpapi
+*.vault
+*.vault.*.tmp
 *.sqlite*
 *.log
 .env*

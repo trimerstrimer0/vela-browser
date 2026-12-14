@@ -6,6 +6,8 @@ import {
   Menu,
   nativeImage,
   protocol,
+  powerMonitor,
+  shell as systemShell,
   session,
   type Input,
   type MenuItemConstructorOptions,
@@ -16,6 +18,7 @@ import { join } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { browserProfiles, suggestions } from './native'
+import { Vault } from './vault'
 import { Store } from './store'
 import { Tabs } from './tabs'
 import { Protection } from './protection'
@@ -91,6 +94,7 @@ function setupProtocol() {
 }
 class Space {
   readonly dir: string
+  readonly vault?: Vault
   readonly store: Store
   readonly ses: Session
   readonly protection: Protection
@@ -107,6 +111,10 @@ class Space {
   ) {
     this.dir = join(root, profile.id)
     this.store = new Store(this.dir, priv)
+    if (!priv)
+      this.vault = new Vault(this.dir, profile.id, (id) => {
+        for (const w of this.members) if (w.win.id === id) w.send('vaultLocked')
+      })
     if (priv) {
       const parent = spaces.get(profile.id)
       if (parent)
@@ -114,7 +122,6 @@ class Space {
           ...parent.store.settings(),
           aiEnabled: false,
           restore: false,
-          askDownload: true,
           wallpaper: 'dusk',
           updateUrl: '',
           endpoint: '',
@@ -178,6 +185,7 @@ class Space {
   }
   async release() {
     this.released = true
+    this.vault?.lock()
     clearTimeout(this.timer)
     try {
       await this.importing?.catch(() => {})
@@ -262,6 +270,7 @@ class Shell {
     })
     this.tabs = new Tabs(win, space.ses, {
       changed: () => {
+        if (space.vault?.owns(win.id) && !this.tabs?.showingPasswords()) space.vault.lock(win.id)
         this.refresh()
         space.schedule()
       },
@@ -274,6 +283,7 @@ class Shell {
         space.changed()
       },
       key: (i) => this.shortcut(i),
+      shellNavigation: (direction) => this.send('action', direction),
       settings: () => space.store.settings(),
       canSleep: (wc) => space.protection.canSleep(wc),
       command: (name, arg) => this.action(name, arg),
@@ -284,13 +294,20 @@ class Shell {
     win.on('unmaximize', () => this.refresh())
     win.on('enter-full-screen', () => this.refresh())
     win.on('leave-full-screen', () => this.refresh())
+    const lock = () => space.vault?.lock(win.id)
+    win.on('blur', lock)
+    win.on('hide', lock)
+    win.on('minimize', lock)
+    ui.on('did-start-loading', lock)
     ui.on('render-process-gone', () => {
+      lock()
       this.ready = false
       this.tabs.layout(null)
       if (!win.isDestroyed() && this.crash++ < 2) void ui.loadURL(start)
       else dialog.showErrorBox('Vela', 'Не удалось восстановить интерфейс. Перезапустите Vela.')
     })
     win.on('close', () => {
+      lock()
       if (!quitting && space.members.size === 1) space.persist()
       this.ready = false
       clearTimeout(this.timer)
@@ -364,6 +381,7 @@ class Shell {
         'assistant',
         'settings/extra',
         'settings/profiles',
+        'settings/passwords',
       ].includes(name)
     )
       return this.signal(name)
@@ -529,6 +547,7 @@ class Shell {
               item('Печать', 'Print', 'print', 'Ctrl+P', web),
               item('Полный экран', 'Full screen', 'fullscreen', 'F11'),
               sep,
+              item('Пароли и аккаунты', 'Passwords & accounts', 'settings/passwords', undefined, !s.priv),
               item('Расширения и AI', 'Extensions and AI', 'settings/extra'),
               item('Настройки', 'Settings', 'settings/', 'Ctrl+,'),
               item('Выйти из Vela', 'Quit Vela', 'quit'),
@@ -551,6 +570,7 @@ class Shell {
         'note',
         'removeNote',
         'folder',
+        'resetFolder',
         'pickWallpaper',
         'clear',
         'download',
@@ -751,6 +771,18 @@ class Shell {
         db.removeFolder(string(a, 240))
         lib()
         break
+      case 'googleExternal':
+        if (!s.priv && !s.released) {
+          s.vault?.lock(win.id)
+          await systemShell.openExternal('https://myaccount.google.com/')
+        }
+        break
+      case 'vault': {
+        if (!s.vault || s.priv || s.released) return { error: 'locked' }
+        if (a?.op !== 'lock' && (!t.showingPasswords() || (a?.op !== 'status' && !win.isFocused())))
+          return { error: 'locked' }
+        return s.vault.request(win.id, a)
+      }
       case 'browserProfiles':
         if (s.priv) return []
         return browserProfiles()
@@ -825,6 +857,10 @@ class Shell {
         for (const w of s.members) w.refresh()
         break
       }
+      case 'resetFolder':
+        db.set({ downloadDir: '' })
+        lib()
+        break
       case 'folder': {
         const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] })
         if (r.canceled) return
@@ -993,6 +1029,11 @@ else {
     .then(async () => {
       Menu.setApplicationMenu(null)
       setupProtocol()
+      const lockAll = () => {
+        for (const s of spaces.values()) s.vault?.lock()
+      }
+      powerMonitor.on('lock-screen', lockAll)
+      powerMonitor.on('suspend', lockAll)
       loadProfiles()
       ipcMain.handle('vela:request', async (e, name, a) => {
         const shell = windows.get(e.sender.id)
@@ -1006,6 +1047,8 @@ else {
         try {
           return await shell.run(name, a)
         } catch (err) {
+          if (name === 'vault') return { error: 'locked' }
+          if (name === 'importBrowser' || name === 'browserProfiles') return { error: describe(err) }
           shell.send('error', describe(err))
           return undefined
         }

@@ -17,6 +17,7 @@ type Hooks = {
   visit: (url: string, title: string) => void
   closed: (tab: Tab) => void
   key: (input: Input) => boolean
+  shellNavigation?: (direction: 'back' | 'forward') => void
   settings: () => Settings
   canSleep?: (wc: WebContents) => boolean
   command: (name: string, arg?: any) => void
@@ -469,6 +470,10 @@ class Page {
     wc.on('focus', () => {
       if (current()) this.owner.focused(this)
     })
+    if (process.platform === 'win32')
+      wc.on('before-mouse-event', (event, mouse) => {
+        if (current()) this.owner.sideButton(event, mouse)
+      })
     wc.on('before-input-event', (event, input) => {
       if (!current()) return
       if (input.type === 'keyDown' && input.key === 'Escape' && this.owner.exitPageFullscreen()) {
@@ -510,6 +515,33 @@ export class Tabs {
   private scanning?: Promise<number>
   private readonly sleeper: NodeJS.Timeout
   private readonly resize = () => this.paint()
+  // Windows emits an app command for buttons outside Chromium's input target
+  // and for mouse drivers that send browser commands directly.
+  private readonly appCommand = (_event: Electron.Event, command: string) => {
+    if (command === 'browser-backward') this.navigateHistory('back')
+    else if (command === 'browser-forward') this.navigateHistory('forward')
+  }
+
+  readonly sideButton = (event: Electron.Event, mouse: Electron.MouseInputEvent) => {
+    // Electron 45 reports these Chromium buttons at runtime but omits them in its types.
+    const button: string | undefined = mouse.button
+    if (button !== 'back' && button !== 'forward') return
+    event.preventDefault()
+    if (mouse.type !== 'mouseUp') return
+    const selected = this.selected
+    // Returning to a shell tab can destroy the event source. Leave the native
+    // input callback first. Cancelling the event prevents Chromium's own history step.
+    setImmediate(() => {
+      if (selected && selected === this.selected) this.navigateHistory(button)
+    })
+  }
+
+  private navigateHistory(direction: 'back' | 'forward') {
+    // The renderer owns reader mode and dialogs. It decides whether to close
+    // its overlay, ignore the command, or invoke the normal navigation action.
+    if (!this.bounds && !this.full && this.hooks.shellNavigation) this.hooks.shellNavigation(direction)
+    else this[direction]()
+  }
 
   constructor(
     readonly win: BrowserWindow,
@@ -517,6 +549,10 @@ export class Tabs {
     readonly hooks: Hooks,
   ) {
     win.on('resize', this.resize)
+    if (process.platform === 'win32') {
+      win.on('app-command', this.appCommand)
+      win.webContents.on('before-mouse-event', this.sideButton)
+    }
     this.sleeper = setInterval(() => {
       void this.reclaim('auto').catch(() => {})
     }, 5000)
@@ -665,6 +701,9 @@ export class Tabs {
     this.refresh()
   }
 
+  showingPasswords() {
+    return this.selected?.data.internal === 'settings' && this.selected.data.section === 'passwords'
+  }
   snapshot(): SavedWindow {
     return {
       tabs: this.pages.map((p) => ({
@@ -1108,6 +1147,8 @@ export class Tabs {
     this.gone = true
     clearInterval(this.sleeper)
     this.win.removeListener('resize', this.resize)
+    this.win.removeListener('app-command', this.appCommand)
+    if (!this.win.isDestroyed()) this.win.webContents.removeListener('before-mouse-event', this.sideButton)
     for (const page of this.pages) page.release()
     this.pages = []
     this.selected = this.companion = this.full = undefined

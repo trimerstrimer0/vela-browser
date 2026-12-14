@@ -1,13 +1,42 @@
 import React, { useState } from 'react'
 import { ArrowDownToLine, FileUp, LoaderCircle, RefreshCw, Search } from 'lucide-react'
+import type { BrowserProfile as Source, ImportResult } from '../shared'
 import './import.css'
 
-type Source = {
-  id: string
-  browser: string
-  name: string
-  bookmarks: boolean
-  history: boolean
+type Failure = { error: string }
+const historyWarnings: Record<NonNullable<ImportResult['historyWarning']>, [string, string]> = {
+  busy: [
+    'Файл истории занят. Закройте исходный браузер и повторите импорт.',
+    'The history file is in use. Close the source browser and try again.',
+  ],
+  denied: [
+    'Нет доступа к файлам истории. Проверьте права на чтение папки профиля.',
+    'Access to the history files was denied. Check read permissions for the profile folder.',
+  ],
+  missing: [
+    'Файл истории не найден. Обновите список профилей и выберите исходный профиль заново.',
+    'The history file is missing. Refresh the list and select the source profile again.',
+  ],
+  changed: [
+    'История изменилась во время копирования. Закройте исходный браузер и повторите импорт.',
+    'History changed while it was being copied. Close the source browser and try again.',
+  ],
+  journal: [
+    'Не удалось проверить журнал базы истории. Откройте исходный браузер, закройте его через меню и повторите импорт.',
+    'Vela could not verify the history database journal. Open the source browser, quit it from its menu and try again.',
+  ],
+  format: [
+    'Файл истории повреждён или его формат не поддерживается.',
+    'The history file is damaged or its format is unsupported.',
+  ],
+  read: [
+    'Не удалось прочитать историю. Проверьте доступность диска и повторите импорт.',
+    'Vela could not read the history file. Check that the drive is available and try again.',
+  ],
+  snapshot: [
+    'Не удалось создать или прочитать временную копию истории. Проверьте свободное место и права на запись в папку Vela.',
+    'Vela could not create or read a temporary history copy. Check free space and write permissions for the Vela folder.',
+  ],
 }
 type Props = {
   t: (ru: string, en: string) => string
@@ -20,12 +49,30 @@ export function ImportPanel({ t, call, profile }: Props) {
   const [selected, setSelected] = useState('')
   const [types, setTypes] = useState({ bookmarks: false, history: false })
   const [busy, setBusy] = useState<'scan' | 'browser' | 'html' | null>(null)
-  const [message, setMessage] = useState('')
+  const [message, setMessage] = useState<string | ImportResult>('')
   const source = sources?.find((s) => s.id === selected)
   const pending = busy !== null
   const spinner = <LoaderCircle className="vp-spin" size={15} aria-hidden />
   const number = (value: number) => value.toLocaleString(t('ru-RU', 'en-US'))
   const noNew = t('Новых записей нет. Повторы пропущены.', 'No new entries. Duplicates were skipped.')
+
+  function summary(result: ImportResult) {
+    const b = number(result.bookmarks)
+    if (result.historyWarning)
+      return (
+        <div className="vp-copy">
+          <strong>{t('История не импортирована', 'History was not imported')}</strong>
+          <small>{t(...historyWarnings[result.historyWarning])}</small>
+          <small>{t('Добавлено закладок — ' + b + '.', 'Bookmarks added — ' + b + '.')}</small>
+        </div>
+      )
+    if (!result.bookmarks && !result.history) return noNew
+    const h = number(result.history)
+    return t(
+      'Добавлено закладок — ' + b + ', посещений — ' + h + '.',
+      'Bookmarks added — ' + b + '. Visits added — ' + h + '.',
+    )
+  }
 
   function choose(s?: Source) {
     setSelected(s?.id ?? '')
@@ -37,11 +84,14 @@ export function ImportPanel({ t, call, profile }: Props) {
     setBusy('scan')
     setMessage('')
     try {
-      const found: Source[] | undefined = await call('browserProfiles')
+      const found: Source[] | Failure | undefined = await call('browserProfiles')
       if (!Array.isArray(found)) {
         setSources(null)
         choose()
-        setMessage(t('Не удалось найти профили. Повторите поиск.', 'Could not list profiles. Try again.'))
+        setMessage(
+          found?.error ||
+            t('Не удалось найти профили. Повторите поиск.', 'Could not list profiles. Try again.'),
+        )
         return
       }
       setSources(found)
@@ -55,22 +105,13 @@ export function ImportPanel({ t, call, profile }: Props) {
     setBusy('browser')
     setMessage('')
     try {
-      const result: { bookmarks: number; history: number } | undefined = await call('importBrowser', {
+      const result: ImportResult | Failure | undefined = await call('importBrowser', {
         profile: source.id,
         bookmarks: source.bookmarks && types.bookmarks,
         history: source.history && types.history,
       })
-      if (!result) return
-      const b = number(result.bookmarks)
-      const h = number(result.history)
-      setMessage(
-        result.bookmarks || result.history
-          ? t(
-              'Добавлено закладок — ' + b + ', посещений — ' + h + '.',
-              'Bookmarks added — ' + b + '. Visits added — ' + h + '.',
-            )
-          : noNew,
-      )
+      if (result) setMessage('error' in result ? result.error : result)
+      else setMessage(t('Не удалось выполнить импорт. Повторите попытку.', 'Import failed. Try again.'))
     } finally {
       setBusy(null)
     }
@@ -162,8 +203,8 @@ export function ImportPanel({ t, call, profile }: Props) {
             </div>
             <p>
               {t(
-                'Перед импортом закройте исходный браузер. Vela добавит только веб-адреса и пропустит повторы. Пароли, cookies и открытые вкладки останутся в исходном браузере.',
-                'Close the source browser before importing. Vela copies web addresses and skips duplicates. Passwords, cookies and open tabs stay in the source browser.',
+                'Vela читает историю из временной копии и пропускает повторы. Пароли, cookies и открытые вкладки не переносятся.',
+                'Vela reads history from a temporary copy and skips duplicates. Passwords, cookies and open tabs are never imported.',
               )}
             </p>
             <div className="vp-actions">
@@ -200,7 +241,7 @@ export function ImportPanel({ t, call, profile }: Props) {
         </div>
         {message && (
           <div role="status" className="vp-row vp-message vp-import-result">
-            {message}
+            {typeof message === 'string' ? message : summary(message)}
           </div>
         )}
       </div>

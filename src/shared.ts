@@ -3,6 +3,11 @@ export interface Suggestion {
   url: string
   count: number
 }
+export interface ImportResult {
+  bookmarks: number
+  history: number
+  historyWarning?: 'busy' | 'denied' | 'missing' | 'changed' | 'journal' | 'format' | 'read' | 'snapshot'
+}
 export interface BrowserProfile {
   id: string
   browser: string
@@ -86,6 +91,7 @@ export const defaults = {
   showDate: true,
   showSearch: true,
   showFavorites: true,
+  showYandex: true,
   showFrequent: true,
   showClosed: true,
   restore: true,
@@ -98,7 +104,7 @@ export const defaults = {
   blockAds: true,
   blockTrackers: true,
   blockCookies: true,
-  askDownload: true,
+  askDownloadLocation: false,
   downloadDir: '',
   permissions: 'ask' as 'ask' | 'deny',
   clearOnExit: false,

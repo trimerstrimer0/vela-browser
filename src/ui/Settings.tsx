@@ -6,6 +6,7 @@ import {
   PanelsTopLeft,
   EyeOff,
   ShieldCheck,
+  KeyRound,
   ArrowDownToLine,
   Keyboard,
   Languages,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react'
 import { engines, type State, type Settings } from '../shared'
 import './settings.css'
+import { Vault, Accounts } from './Vault'
 import { ImportPanel } from './ImportPanel'
 
 type Props = {
@@ -43,6 +45,7 @@ const navigation: [string, LucideIcon, string, string][] = [
   ['tabs', PanelsTopLeft, 'Вкладки', 'Tabs'],
   ['privacy', EyeOff, 'Приватность', 'Privacy'],
   ['security', ShieldCheck, 'Безопасность', 'Security'],
+  ['passwords', KeyRound, 'Пароли и аккаунты', 'Passwords & accounts'],
   ['downloads', ArrowDownToLine, 'Загрузки', 'Downloads'],
   ['keys', Keyboard, 'Горячие клавиши', 'Keyboard shortcuts'],
   ['language', Languages, 'Язык', 'Language'],
@@ -373,8 +376,8 @@ export function Preferences({ state, section, go, call, t }: Props) {
               <div className="vp-form">
                 <p>
                   {t(
-                    'Введите ярлык и поисковый запрос через пробел. Например, «yt музыка».',
-                    'Type a shortcut, a space and your query. For example, “yt music”.',
+                    'Введите «ya погода» для поиска в Яндексе или «yt музыка» для YouTube. Свой ярлык ya можно задать ниже.',
+                    'Use “ya weather” for Yandex or “yt music” for YouTube. You can override ya below.',
                   )}
                 </p>
                 <label>
@@ -458,6 +461,16 @@ export function Preferences({ state, section, go, call, t }: Props) {
               {flag('showDate', t('Дата', 'Date'))}
               {flag('showSearch', t('Строка поиска', 'Search box'))}
               {flag('showFavorites', t('Избранное', 'Favorites'))}
+              {!state.privateMode &&
+                flag(
+                  'showYandex',
+                  t('Яндекс в избранном', 'Yandex in favorites'),
+                  t(
+                    'Скрыть плитку можно и правой кнопкой мыши.',
+                    'You can also right-click the tile to hide it.',
+                  ),
+                  !p.showFavorites,
+                )}
               {flag(
                 'showFrequent',
                 t('Часто посещаемые сайты', 'Frequently visited sites'),
@@ -682,6 +695,14 @@ export function Preferences({ state, section, go, call, t }: Props) {
             </Group>
           </>
         )
+      case 'passwords':
+        return state.privateMode ? (
+          <Group>
+            <Row title={privateText} />
+          </Group>
+        ) : (
+          <Vault t={t} call={call} profile={state.profile.name} />
+        )
       case 'downloads':
         return (
           <Group>
@@ -689,13 +710,18 @@ export function Preferences({ state, section, go, call, t }: Props) {
               title={t('Папка для файлов', 'Download location')}
               hint={p.downloadDir || t('Папка «Загрузки» Windows', 'Windows Downloads folder')}
             >
+              {p.downloadDir && (
+                <button className="vp-btn" onClick={() => call('resetFolder')}>
+                  {t('В «Загрузки»', 'Use Downloads')}
+                </button>
+              )}
               <button className="vp-btn" onClick={() => call('folder')}>
                 <FolderOpen size={15} />
                 {t('Изменить', 'Change')}
               </button>
             </Row>
             {flag(
-              'askDownload',
+              'askDownloadLocation',
               t('Спрашивать, куда сохранить файл', 'Ask where to save files'),
               t(
                 'Для программ и неизвестных типов файлов Vela всегда запрашивает подтверждение.',
@@ -756,6 +782,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
         ) : (
           <>
             <ImportPanel t={t} call={call} profile={state.profile.name} />
+            <Accounts t={t} call={call} />
             <Group title={t('Профили на этом компьютере', 'Profiles on this computer')}>
               {state.profiles.map(({ name, id }) => (
                 <Row

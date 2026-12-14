@@ -29,7 +29,10 @@ if (!process.versions.electron) {
 } else {
   const { app, BrowserWindow, dialog, session } = require('electron')
   const dir = process.argv[2]
+  const downloads = path.join(dir, 'Загрузки')
+  fs.mkdirSync(downloads)
   app.setPath('userData', dir)
+  app.setPath('downloads', downloads)
   app.disableHardwareAcceleration()
   app.commandLine.appendSwitch(
     'host-resolver-rules',
@@ -41,7 +44,9 @@ if (!process.versions.electron) {
     .then(async () => {
       const { Store, Protection } = require(path.join(dir, 'core.cjs'))
       const store = new Store(dir, false)
-      store.set({ downloadDir: dir, askDownload: false })
+      assert.equal(store.settings().downloadDir, '')
+      assert.equal(store.settings().askDownloadLocation, false)
+      assert.equal(app.getPath('downloads'), downloads)
       const ses = session.fromPartition('persist:protection-test')
       let changes = 0
       let downloadChanges = 0
@@ -58,10 +63,25 @@ if (!process.versions.electron) {
       const web = win.webContents
 
       let trackingRequests = 0
+      const pending = []
       const chunk = Buffer.alloc(65536, 'A')
       const server = http.createServer((req, res) => {
         res.setHeader('Access-Control-Allow-Origin', '*')
-        if (req.url === '/file') {
+        if (req.url.startsWith('/parallel/')) {
+          res.writeHead(200, {
+            'Content-Disposition': 'attachment; filename="report.txt"',
+            'Content-Type': 'text/plain',
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-store',
+          })
+          // Send a full chunk before holding the response open for the collision test.
+          res.write(('fixture ' + req.url.slice('/parallel/'.length)).padEnd(65536))
+          pending.push(res)
+        } else if (req.url.startsWith('/prompt/')) {
+          res.setHeader('Content-Disposition', 'attachment; filename="sample.' + req.url.slice(8) + '"')
+          res.setHeader('Content-Type', 'application/octet-stream')
+          res.end('plain fixture')
+        } else if (req.url === '/file') {
           res.writeHead(200, {
             'Content-Disposition': 'attachment; filename="sample.txt"',
             'Content-Length': chunk.length * 32,
@@ -166,7 +186,8 @@ if (!process.versions.electron) {
             JSON.stringify(origin + '/cookie/' + value) +
             ', {credentials:"include"}).then(r=>r.text())',
         )
-      const storedProbe = async (origin) => (await ses.cookies.get({ url: origin, name: 'probe' }))[0]?.value
+      const storedProbe = async (origin) =>
+        (await ses.cookies.get({ url: origin, name: 'probe' }))[0]?.value
       store.set({ blockCookies: false })
       assert.equal(await cookieProbe(third, 'before'), '')
       assert.equal(await storedProbe(third), 'before')
@@ -181,6 +202,80 @@ if (!process.versions.electron) {
       assert.equal(await storedProbe(third), 'after')
       store.set({ blockCookies: true })
       console.log('PASS third-party Cookie and Set-Cookie filtering, first-party access and live toggles')
+      // A 1.1 profile persisted the old prompt default alongside the selected directory.
+      const profile = path.join(dir, 'upgraded')
+      const legacy = new (require('../dist/vela.node').Database)(profile, false)
+      legacy.call('set', JSON.stringify({ askDownload: true, downloadDir: downloads }))
+      legacy.close()
+      const upgraded = new Store(profile, false)
+      assert.equal(upgraded.settings().downloadDir, downloads)
+      assert.equal(upgraded.settings().askDownloadLocation, false)
+      const otherSession = session.fromPartition('persist:protection-upgraded')
+      const otherManager = new Protection(otherSession, upgraded, () => {})
+      const other = new BrowserWindow({
+        show: false,
+        webPreferences: {
+          session: otherSession,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+        },
+      })
+      await other.loadURL(url + '/')
+      fs.writeFileSync(path.join(downloads, 'report.txt'), 'keep')
+      const parallel = () => [...store.downloads(), ...upgraded.downloads()]
+      web.downloadURL(url + '/parallel/one')
+      web.downloadURL(url + '/parallel/two')
+      other.webContents.downloadURL(url + '/parallel/three')
+      // No response can finish before paths have been picked for all three items.
+      await wait(() => pending.length === 3 && parallel().length === 3)
+      const names = ['report (1).txt', 'report (2).txt', 'report (3).txt']
+      assert.deepEqual(
+        parallel()
+          .map((d) => d.path)
+          .sort(),
+        names.map((n) => path.join(downloads, n)),
+      )
+      for (const response of pending) response.end()
+      await wait(() => parallel().every((d) => d.state === 'completed'))
+      assert.equal(fs.readFileSync(path.join(downloads, 'report.txt'), 'utf8'), 'keep')
+      assert.deepEqual(
+        names.map((n) => fs.readFileSync(path.join(downloads, n), 'utf8').trimEnd()).sort(),
+        ['fixture one', 'fixture three', 'fixture two'],
+      )
+      other.destroy()
+      otherManager.dispose()
+      upgraded.set({ askDownloadLocation: true })
+      upgraded.close()
+      const reopened = new Store(profile, false)
+      assert.equal(reopened.settings().askDownloadLocation, true)
+      assert.equal(reopened.settings().downloadDir, downloads)
+      reopened.close()
+      console.log(
+        'PASS automatic Windows Downloads, 1.1 settings upgrade, concurrent filenames across profiles',
+      )
+
+      // Inspect the actual DownloadItem before Chromium opens a native dialog. Route the
+      // inert test response to a temporary text file to avoid interaction on test machines.
+      async function prompt(ext, expectedTitle) {
+        const destination = path.join(downloads, 'prompt-' + ext + '.txt')
+        let options
+        ses.once('will-download', (_, item) => {
+          options = item.getSaveDialogOptions()
+          item.setSavePath(destination)
+        })
+        web.downloadURL(url + '/prompt/' + ext)
+        await wait(() => store.downloads().some((d) => d.path === destination && d.state === 'completed'))
+        assert.equal(options.title, expectedTitle)
+        assert.equal(options.defaultPath, path.join(downloads, 'sample.' + ext))
+        assert.equal(fs.readFileSync(destination, 'utf8'), 'plain fixture')
+      }
+      await prompt('exe', 'Проверьте источник перед сохранением файла')
+      store.set({ askDownloadLocation: true })
+      await prompt('txt', 'Сохранить файл')
+      store.set({ askDownloadLocation: false, downloadDir: dir })
+      store.clearDownloads()
+      console.log('PASS warning for executable names and optional save dialog for ordinary files')
       const first = () => store.data().downloads[0]
       const beforeDownload = changes
       fs.writeFileSync(path.join(dir, 'sample.txt'), 'original')
@@ -206,7 +301,9 @@ if (!process.versions.electron) {
       assert.equal(first().id, id)
       assert.equal(changes, beforeDownload)
       assert.ok(downloadChanges >= 7)
-      console.log('PASS real Chromium downloads, collision handling, pause, resume, cancellation and removal')
+      console.log(
+        'PASS real Chromium downloads, collision handling, pause, resume, cancellation and removal',
+      )
       await manager.clear(['cookies', 'cache', 'permissions', 'downloads', 'history'])
       assert.equal(changes, beforeDownload + 1)
       assert.equal((await ses.cookies.get({ url })).length, 0)
