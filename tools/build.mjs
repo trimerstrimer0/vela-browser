@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { build } from 'esbuild'
@@ -13,6 +14,7 @@ const metadata = JSON.parse(
   }),
 )
 cp(join(metadata.target_directory, 'release', 'vela_core.dll'), 'dist/vela.node')
+const nativeDigest = createHash('sha256').update(readFileSync('dist/vela.node')).digest('hex')
 const common = { bundle: true, minify: true, legalComments: 'eof', logLevel: 'info' }
 await Promise.all([
   build({
@@ -23,6 +25,7 @@ await Promise.all([
     platform: 'node',
     format: 'cjs',
     external: ['electron'],
+    define: { __VELA_NATIVE_SHA256__: JSON.stringify(nativeDigest) },
     target: 'node24',
   }),
   build({

@@ -1,12 +1,12 @@
 import { app, dialog, safeStorage, type BrowserWindow, type Session, type WebContents } from 'electron'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
-import { isAbsolute, join } from 'node:path'
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { join, parse, relative } from 'node:path'
 
 type Article = { title: string; text: string; byline: string }
 type ExtensionInfo = { id: string; name: string; version: string }
-type Installed = ExtensionInfo & { path: string }
+type Installed = ExtensionInfo & { path: string; approval?: string }
 type Credentials = { endpoint: string; key: string; profile: string }
 
 // The UI never receives HTML, an API key, an extension directory or a Node handle.
@@ -111,11 +111,99 @@ async function readAnswer(response: Response) {
   throw new Error('Не удалось прочитать ответ. Проверьте совместимость API с Chat Completions.')
 }
 
+// Hash unpacked files in deterministic order. Only user-selected folders on
+// the profile drive are eligible. Never follow a junction or hash ASAR contents
+// through Electron's virtual file system.
+async function inspectExtension(path: string, profile: string) {
+  const invalid = new Error('Выберите папку без ссылок на локальном диске профиля Vela.')
+  const large = new Error('Расширение слишком велико для безопасной проверки.')
+  const root = parse(profile).root
+  if (!/^[a-z]:\\/i.test(path) || path.length > 4096 || path.slice(0, 3).toLowerCase() !== root.toLowerCase())
+    throw invalid
+  const validName = (s: string) => s && !/[\\/:\p{Cc}\p{Cf}]|[. ]$|\.asar$/iu.test(s)
+  const drive = (await lstat(profile)).dev
+  let parent = root
+  for (const component of path.slice(3).split('\\')) {
+    if (!validName(component)) throw invalid
+    parent = join(parent, component)
+    const info = await lstat(parent)
+    if (info.isSymbolicLink() || !info.isDirectory() || info.dev !== drive) throw invalid
+  }
+  if ((await realpath(path)).toLowerCase() !== path.toLowerCase()) throw invalid
+  const manifestPath = join(path, 'manifest.json')
+  const manifest = await lstat(manifestPath).catch(() => null)
+  if (!manifest?.isFile() || manifest.isSymbolicLink() || manifest.nlink !== 1 || manifest.size > 1_048_576)
+    throw new Error('Нужен обычный файл manifest.json размером до 1 МБ.')
+  const digest = createHash('sha256')
+  let files = 0,
+    bytes = 0,
+    description = ''
+  async function walk(dir: string, depth: number) {
+    if (depth > 24) throw large
+    const names = (await readdir(dir)).sort()
+    files += names.length
+    if (files > 5000) throw large
+    for (const name of names) {
+      if (!validName(name)) throw invalid
+      const child = join(dir, name)
+      const info = await lstat(child)
+      if (info.isSymbolicLink() || info.dev !== drive) throw invalid
+      digest.update(JSON.stringify([relative(path, child), info.isDirectory() ? -1 : info.size]))
+      if (info.isDirectory()) {
+        await walk(child, depth + 1)
+        continue
+      }
+      if (!info.isFile() || info.nlink !== 1) throw invalid
+      bytes += info.size
+      if (info.size > 32 * 1024 * 1024 || bytes > 128 * 1024 * 1024) throw large
+      const content = await readFile(child)
+      if (content.length !== info.size) throw invalid
+      digest.update(content)
+      if (child.toLowerCase() === manifestPath.toLowerCase()) description = content.toString('utf8')
+    }
+  }
+  await walk(path, 0)
+  return { digest: digest.digest('hex'), description }
+}
+
+function permissionSummary(description: string) {
+  const invalid = new Error('Не удалось проверить разрешения расширения. Проверьте manifest.json.')
+  try {
+    const manifest = JSON.parse(description.replace(/^\uFEFF/, ''))
+    const summary = (groups: unknown[]) => {
+      const result = new Set<string>()
+      for (const group of groups) {
+        if (group === undefined) continue
+        if (!Array.isArray(group)) throw invalid
+        for (const value of group) {
+          if (typeof value !== 'string' || !value.trim() || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value))
+            throw invalid
+          result.add(value)
+        }
+      }
+      return Array.from(result).join(', ') || 'не указаны'
+    }
+    const required = summary([manifest.permissions, manifest.host_permissions])
+    const optional = summary([manifest.optional_permissions, manifest.optional_host_permissions])
+    const sites = summary((manifest.content_scripts ?? []).map((s: { matches: unknown }) => s.matches))
+    const details = [
+      'Запрашиваемые права и сайты — ' + required,
+      'Дополнительные права и сайты — ' + optional,
+      'Страницы для скриптов — ' + sites,
+    ].join('\n')
+    if (details.length > 1800) throw invalid
+    return details
+  } catch {
+    throw invalid
+  }
+}
+
 export class Extras {
   private readonly installed = new Map<string, Installed>()
   private readonly keyFile: string
   private readonly extFile: string
   private editing = false
+  private disposed = false
 
   constructor(
     private dir: string,
@@ -132,35 +220,59 @@ export class Extras {
     if (!existsSync(this.extFile)) return
     let saved: unknown
     try {
+      const info = await lstat(this.extFile)
+      if (!info.isFile() || info.size > 4 * 1024 * 1024) return
       saved = JSON.parse(await readFile(this.extFile, 'utf8'))
     } catch {
       console.warn('Vela • Не удалось прочитать список расширений.')
       return
     }
     if (!Array.isArray(saved)) return
-    for (const entry of saved) {
+    let revoked = false
+    for (const entry of saved.slice(0, 50)) {
       if (
         typeof entry?.path !== 'string' ||
-        !isAbsolute(entry.path) ||
-        entry.path.startsWith('\\\\') ||
+        entry.path.length > 4096 ||
         typeof entry.name !== 'string' ||
         typeof entry.id !== 'string' ||
-        !/^[a-p]{32}$/.test(entry.id)
+        !/^[a-p]{32}$/.test(entry.id) ||
+        this.installed.has(entry.id)
       )
         continue
+      const { id, path, approval } = entry
       try {
-        const { name, id, version } = await this.ses.extensions.loadExtension(entry.path, {
-          allowFileAccess: false,
-        })
-        this.installed.set(id, { path: entry.path, name, id, version })
+        // Legacy records and changes to the list itself grant no permission.
+        // Authenticate the path before opening any directory named in the list.
+        if (typeof approval !== 'string' || !approval || approval.length > 65536) throw new Error()
+        const { result } = await safeStorage.decryptStringAsync(Buffer.from(approval, 'base64'))
+        const approved = JSON.parse(result)
+        if (
+          approved.profile !== this.dir ||
+          approved.path !== path ||
+          approved.id !== id ||
+          approved.digest !== (await inspectExtension(path, this.dir)).digest
+        )
+          throw new Error()
+        if (this.disposed) return
+        const loaded = await this.ses.extensions.loadExtension(path, { allowFileAccess: false })
+        if (this.disposed || loaded.id !== id) {
+          this.ses.extensions.removeExtension(loaded.id)
+          if (this.disposed) return
+          throw new Error()
+        }
+        this.installed.set(id, { path, name: loaded.name, id, version: loaded.version, approval })
       } catch {
-        // Keep missing directories removable, and retry them at next startup.
-        this.installed.set(entry.id, { path: entry.path, name: entry.name, id: entry.id, version: '' })
+        // Invalidate stale consent and keep this row removable in Settings.
+        if (approval) revoked = true
+        this.installed.set(id, { path, name: entry.name.slice(0, 250), id, version: '' })
       }
     }
+    if (revoked && !this.disposed)
+      await this.persist().catch(() => console.warn('Vela • Не удалось сохранить статус расширений.'))
   }
 
   dispose() {
+    this.disposed = true
     for (const id of this.installed.keys()) {
       try {
         if (this.ses.extensions.getExtension(id)) this.ses.extensions.removeExtension(id)
@@ -175,12 +287,13 @@ export class Extras {
     return Array.from(this.installed.values(), ({ id, name, version }) => ({
       id,
       name,
-      version: version || 'Не загружено',
+      version,
     }))
   }
 
   private checkExtensions() {
     if (this.privateMode) throw new Error('Расширения недоступны в режиме инкогнито.')
+    if (this.disposed) throw new Error('Профиль закрыт.')
     if (this.editing) throw new Error('Завершите предыдущее действие с расширением.')
   }
 
@@ -193,35 +306,51 @@ export class Extras {
         properties: ['openDirectory'],
       })
       if (selection.canceled || !selection.filePaths[0]) return false
-      const path = await realpath(selection.filePaths[0])
-      if (path.startsWith('\\\\')) throw new Error('Сохраните расширение на локальный диск.')
-      const manifest = join(path, 'manifest.json')
-      if (!(await stat(manifest).catch(() => null))?.isFile())
-        throw new Error('В этой папке нет файла manifest.json.')
-      if (Array.from(this.installed.values()).some((e) => e.path === path && e.version))
-        throw new Error('Это расширение уже установлено.')
+      const path = selection.filePaths[0]
+      const prior = Array.from(this.installed.values()).find(
+        (e) => e.path.toLowerCase() === path.toLowerCase(),
+      )
+      if (prior?.version) throw new Error('Это расширение уже установлено.')
+      if (!prior && this.installed.size >= 50)
+        throw new Error('Сначала удалите одно из установленных расширений.')
+      if (!(await safeStorage.isAsyncEncryptionAvailable()))
+        throw new Error('Недоступна системная защита разрешений.')
+      const { digest, description } = await inspectExtension(path, this.dir)
+      const permissions = permissionSummary(description)
+      if (this.disposed || win.isDestroyed()) return false
       const { response } = await dialog.showMessageBox(win, {
         type: 'warning',
         title: 'Установка расширения',
-        message: 'Доверяете этому расширению?',
+        message: prior ? 'Разрешить запуск расширения заново?' : 'Доверяете этому расширению?',
         detail:
-          'Расширение может читать и изменять данные сайтов. Vela будет загружать его из этой папки при каждом запуске. Поддерживается часть API Chromium.\n\n' +
+          'Расширение может читать и изменять данные сайтов. Проверьте источник и права перед установкой.\n\n' +
+          permissions +
+          '\n\n' +
           path,
-        buttons: ['Отмена', 'Установить'],
+        buttons: ['Отмена', 'Разрешить и установить'],
         defaultId: 0,
         cancelId: 0,
         noLink: true,
       })
-      if (response !== 1) return false
+      if (response !== 1 || this.disposed || win.isDestroyed()) return false
+      if (digest !== (await inspectExtension(path, this.dir)).digest)
+        throw new Error('Файлы расширения изменились. Выберите папку повторно и проверьте права.')
+      if (this.disposed || win.isDestroyed()) return false
       const { id, name, version } = await this.ses.extensions.loadExtension(path, { allowFileAccess: false })
       const previous = this.installed.get(id)
-      this.installed.set(id, { id, name, version, path })
       try {
+        const approved = await safeStorage.encryptStringAsync(
+          JSON.stringify({ id, profile: this.dir, path, digest }),
+        )
+        if (this.disposed) throw new Error('Профиль закрыт.')
+        if (prior) this.installed.delete(prior.id)
+        this.installed.set(id, { id, name, version, path, approval: approved.toString('base64') })
         await this.persist()
       } catch (error) {
         this.ses.extensions.removeExtension(id)
         this.installed.delete(id)
-        if (previous) this.installed.set(id, previous)
+        if (!this.disposed && previous) this.installed.set(id, previous)
+        if (!this.disposed && prior) this.installed.set(prior.id, prior)
         throw error
       }
       return true

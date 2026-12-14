@@ -701,8 +701,11 @@ export class Tabs {
     this.refresh()
   }
 
+  showingSettings(section: string) {
+    return this.selected?.data.internal === 'settings' && this.selected.data.section === section
+  }
   showingPasswords() {
-    return this.selected?.data.internal === 'settings' && this.selected.data.section === 'passwords'
+    return this.showingSettings('passwords')
   }
   snapshot(): SavedWindow {
     return {

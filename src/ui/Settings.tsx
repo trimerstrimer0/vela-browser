@@ -898,8 +898,8 @@ export function Preferences({ state, section, go, call, t }: Props) {
               <Row
                 title={t('Распакованное расширение', 'Unpacked extension')}
                 hint={t(
-                  'Выберите папку с manifest.json. Поддерживается часть API Chromium.',
-                  'Choose a folder containing manifest.json. A subset of Chromium APIs is supported.',
+                  'Выберите папку с manifest.json на диске профиля Vela. После изменения файлов снова нажмите «Добавить» и проверьте права. Поддерживается часть API Chromium.',
+                  'Choose a folder containing manifest.json on your Vela profile drive. After a file changes, click Add to review permissions again. A subset of Chromium APIs is supported.',
                 )}
               >
                 <button className="vp-btn" onClick={() => call('install')}>
@@ -908,7 +908,17 @@ export function Preferences({ state, section, go, call, t }: Props) {
                 </button>
               </Row>
               {state.extensions.map((ext) => (
-                <Row key={ext.id} title={ext.name} hint={ext.version}>
+                <Row
+                  key={ext.id}
+                  title={ext.name}
+                  hint={
+                    ext.version ||
+                    t(
+                      'Отключено. Чтобы проверить права заново, выберите папку через «Добавить».',
+                      'Disabled. Use Add to select the folder and review its permissions again.',
+                    )
+                  }
+                >
                   <button
                     className="vp-btn"
                     onClick={() =>

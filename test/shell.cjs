@@ -403,13 +403,20 @@ if (!process.versions.electron) {
       await rendered(w, '.va-auth:enabled')
       w.focus()
       w.webContents.focus()
-      await until(() => w.isFocused(), 'foreground vault window')
+      await until(
+        async () => w.isFocused() && (await evaluate(w, 'document.hasFocus()')),
+        'foreground vault window',
+      )
     }
     assert.deepEqual(await request(w, 'vault', { op: 'status' }), { error: 'locked' })
     await openVault()
-    await input(w, field('master'), master)
-    await input(w, field('repeat'), master)
-    await click(w, '.va-auth')
+    // Fill and submit in one renderer task. A real blur between IPC calls clears both fields.
+    await evaluate(
+      w,
+      '(() => { const form = document.querySelector(".va-auth").form; form.elements.master.value = form.elements.repeat.value = ' +
+        JSON.stringify(master) +
+        '; form.requestSubmit() })()',
+    )
     await rendered(w, '.va-add')
     await click(w, '.va-add')
     await input(w, field('site'), 'https://example.test/path')
@@ -496,27 +503,67 @@ if (!process.versions.electron) {
     const start = await state(w)
     assert.equal(start.tabs.length, 1)
     assert.equal(start.library.history.length, 0)
+    w.focus()
+    w.webContents.focus()
+    await until(() => w.isFocused(), 'focused shell')
+    const prefs = w.webContents.getLastWebPreferences()
+    for (const key of ['sandbox', 'contextIsolation', 'webSecurity']) assert.equal(prefs[key], true, key)
+    for (const key of [
+      'nodeIntegration',
+      'nodeIntegrationInWorker',
+      'nodeIntegrationInSubFrames',
+      'webviewTag',
+      'allowRunningInsecureContent',
+    ])
+      assert.equal(prefs[key], false, key)
+    await assert.rejects(
+      w.webContents.session.fetch(origin + '/shell-blocked'),
+      /ERR_BLOCKED_BY_CLIENT|ERR_ABORTED|Failed to fetch/i,
+    )
+    assert.deepEqual(await request(w, 'browserProfiles'), [])
+    const args = { profile: 'chrome:default', bookmarks: true, history: true }
+    assert.match((await request(w, 'importBrowser', args)).error, /Профили/)
     await click(w, '.rail button[title="Настройки"]')
     const id = await settingsTab(w, 'appearance')
     await click(w, '.vp-settings nav button[title="Профили"]')
     await settingsTab(w, 'profiles', id)
-    await importProfiles(w)
-    const yandexHistory = path.join(
-      process.env.LOCALAPPDATA,
-      'Yandex/YandexBrowser/User Data/Profile 2/History',
-    )
-    fs.writeFileSync(yandexHistory, 'incompatible fixture')
-    await click(w, '.vp-import-scan')
-    await rendered(w, '.vp-import input[name="history"]:checked:enabled')
-    await click(w, '.vp-import-run')
-    await until(
-      () =>
-        evaluate(
-          w,
-          'document.querySelector(".vp-import-result")?.textContent.includes("История не импортирована")',
-        ),
-      'partial import warning with no new bookmarks',
-    )
+    const { dialog } = require('electron')
+    const original = dialog.showMessageBox
+    let prompts = 0
+    dialog.showMessageBox = async (parent, options) => {
+      assert.equal(parent, w)
+      assert.equal(options.defaultId, 0)
+      assert.equal(options.cancelId, 0)
+      assert.match(options.detail, /Google Chrome|Яндекс Браузер/)
+      assert.match(options.detail, /Закладки|История посещений/)
+      return { response: prompts++ === 0 ? 0 : 1 }
+    }
+    try {
+      const before = (await state(w)).library.bookmarks.length
+      assert.match((await request(w, 'importBrowser', args)).error, /отмен/)
+      assert.equal((await state(w)).library.bookmarks.length, before)
+      assert.equal((await state(w)).library.history.length, 0)
+      await importProfiles(w)
+      const yandexHistory = path.join(
+        process.env.LOCALAPPDATA,
+        'Yandex/YandexBrowser/User Data/Profile 2/History',
+      )
+      fs.writeFileSync(yandexHistory, 'incompatible fixture')
+      await click(w, '.vp-import-scan')
+      await rendered(w, '.vp-import input[name="history"]:checked:enabled')
+      await click(w, '.vp-import-run')
+      await until(
+        () =>
+          evaluate(
+            w,
+            'document.querySelector(".vp-import-result")?.textContent.includes("История не импортирована")',
+          ),
+        'partial import warning with no new bookmarks',
+      )
+      assert.equal(prompts, 6)
+    } finally {
+      dialog.showMessageBox = original
+    }
     await checkVault(w, id)
     // Return to another tab, then open settings again through the home shortcut.
     await click(w, '.tab', 0)
@@ -687,6 +734,8 @@ if (!process.versions.electron) {
     await preview(w, 'light')
     console.log('Home, appearance, search engine and all settings sections passed.')
 
+    w.focus()
+    await until(() => w.isFocused(), 'foreground window before navigation')
     const view = await submit(w, article)
     const fullWidth = view.getBounds().width
     assert.equal(
@@ -807,6 +856,8 @@ if (!process.versions.electron) {
   async function checkMenus(w, view) {
     const { Menu } = require('electron')
     const popup = Menu.prototype.popup
+    const throttle = view.webContents.getBackgroundThrottling()
+    view.webContents.setBackgroundThrottling(false)
     let items = []
     Menu.prototype.popup = function () {
       items = this.items
@@ -830,12 +881,25 @@ if (!process.versions.electron) {
       w.focus()
       view.webContents.focus()
       await until(() => view.webContents.isFocused(), 'webpage keyboard and pointer focus')
-      await view.webContents.executeJavaScript(
-        'new Promise(resolve => requestAnimationFrame(() => resolve(true)))',
-      )
-      for (const type of ['mouseDown', 'mouseUp'])
-        view.webContents.sendInputEvent({ type, button: 'right', x: 120, y: 120, clickCount: 1 })
-      await until(() => items.some((item) => item.label === 'В закладки'), 'webpage context menu')
+      // An obscured Chromium window can indefinitely suspend animation frames.
+      await Promise.race([
+        view.webContents.executeJavaScript(
+          'new Promise(resolve => requestAnimationFrame(() => resolve(true)))',
+        ),
+        delay(700),
+      ])
+      let lastClick = 0
+      await until(() => {
+        if (items.some((item) => item.label === 'В закладки')) return true
+        if (Date.now() - lastClick > 900) {
+          lastClick = Date.now()
+          w.focus()
+          view.webContents.focus()
+          for (const type of ['mouseMove', 'mouseDown', 'mouseUp'])
+            view.webContents.sendInputEvent({ type, button: 'right', x: 120, y: 120, clickCount: 1 })
+        }
+        return false
+      }, 'webpage context menu')
       items.find((item) => item.label === 'В закладки').click()
       await rendered(w, '.bookmark-editor')
       await click(w, '.bookmark-editor .neutral')
@@ -844,6 +908,7 @@ if (!process.versions.electron) {
       console.log('Application, tab and site context menus, mute and bookmark actions passed.')
     } finally {
       Menu.prototype.popup = popup
+      if (!view.webContents.isDestroyed()) view.webContents.setBackgroundThrottling(throttle)
     }
   }
   // Exercise DOM event handlers on both ends of a drag with a synthetic DataTransfer.

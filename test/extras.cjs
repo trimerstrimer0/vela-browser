@@ -79,11 +79,51 @@ if (!process.versions.electron) {
           name: 'Local test extension',
           version: '1.0',
           manifest_version: 3,
+          permissions: ['storage'],
+          optional_host_permissions: ['https://example.test/*'],
           content_scripts: [{ matches: ['http://127.0.0.1/*'], js: ['test.js'], run_at: 'document_end' }],
         }),
       )
       fs.writeFileSync(path.join(ext, 'test.js'), 'document.documentElement.dataset.vela = "ok"')
-      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [ext] })
+      const picked = (folder) =>
+        (dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] }))
+      dialog.showMessageBox = async () => assert.fail('Unsafe paths cannot reach the consent dialog')
+      for (const bad of [
+        '\\\\example.invalid\\share\\extension',
+        '//example.invalid/share',
+        '..\\extension',
+        path.join(ext, '..', 'nested') + '\\..\\extension',
+      ]) {
+        picked(bad)
+        await assert.rejects(x.install(win))
+      }
+      const linked = path.join(ext, 'linked')
+      const outside = path.join(dir, 'outside')
+      fs.mkdirSync(outside)
+      fs.symlinkSync(outside, linked, 'junction')
+      picked(ext)
+      await assert.rejects(x.install(win), /без ссылок/)
+      picked(linked)
+      await assert.rejects(x.install(win), /без ссылок/)
+      fs.unlinkSync(linked)
+      fs.linkSync(path.join(ext, 'test.js'), path.join(outside, 'duplicate.js'))
+      picked(ext)
+      await assert.rejects(x.install(win), /без ссылок/)
+      fs.unlinkSync(path.join(outside, 'duplicate.js'))
+      const script = path.join(ext, 'test.js')
+      const firstScript = fs.readFileSync(script)
+      dialog.showMessageBox = async (_owner, prompt) => {
+        assert.equal(prompt.defaultId, 0)
+        assert.equal(prompt.cancelId, 0)
+        assert.match(prompt.detail, /http:\/\/127\.0\.0\.1\/\*/)
+        assert.match(prompt.detail, /storage/)
+        assert.match(prompt.detail, /https:\/\/example\.test\/\*/)
+        fs.appendFileSync(script, '\n// edit while prompt open')
+        return { response: 1 }
+      }
+      await assert.rejects(x.install(win), /изменились/)
+      assert.deepEqual(x.list(), [])
+      fs.writeFileSync(script, firstScript)
       dialog.showMessageBox = async () => ({ response: 1 })
       assert.ok(await x.install(win))
       const [entry] = x.list()
@@ -94,9 +134,48 @@ if (!process.versions.electron) {
       const restarted = new Extras(dir, ses, false)
       await restarted.init()
       assert.deepEqual(restarted.list(), [entry])
-      await restarted.remove(entry.id)
+      restarted.dispose()
+      const savedFile = path.join(dir, 'extensions.json')
+      const [saved] = JSON.parse(fs.readFileSync(savedFile, 'utf8'))
+      assert.ok(saved.approval)
+      dialog.showMessageBox = async () => assert.fail('Changed extensions must remain disabled on startup')
+      const verifyDisabled = async () => {
+        const current = new Extras(dir, ses, false)
+        await current.init()
+        assert.equal(current.list().length, 1)
+        assert.equal(current.list()[0].version, '')
+        assert.equal(ses.extensions.getExtension(entry.id), null)
+        return current
+      }
+      fs.appendFileSync(script, '\n// updated fixture')
+      const disabled = await verifyDisabled()
+      assert.equal(JSON.parse(fs.readFileSync(savedFile, 'utf8'))[0].approval, undefined)
+      dialog.showMessageBox = async () => ({ response: 0 })
+      assert.equal(await disabled.install(win), false)
       assert.equal(ses.extensions.getExtension(entry.id), null)
-      console.log('PASS unpacked extension, content script, persistence and removal')
+      dialog.showMessageBox = async (_owner, prompt) => {
+        assert.match(prompt.message, /заново/)
+        return { response: 1 }
+      }
+      assert.ok(await disabled.install(win))
+      assert.deepEqual(disabled.list(), [entry])
+      disabled.dispose()
+      fs.writeFileSync(script, firstScript)
+      const second = path.join(dir, 'second')
+      fs.cpSync(ext, second, { recursive: true })
+      for (const changed of [
+        { ...saved, path: second },
+        { ...saved, approval: undefined },
+      ]) {
+        fs.writeFileSync(savedFile, JSON.stringify([changed]))
+        const rejected = await verifyDisabled()
+        await rejected.remove(entry.id)
+        assert.deepEqual(rejected.list(), [])
+        rejected.dispose()
+      }
+      console.log(
+        'PASS extension grants, local paths, file integrity, confirmation, reapproval, persistence and removal',
+      )
       const api = 'https://example.invalid/v1/chat/completions'
       const key = 'test-only-' + require('node:crypto').randomUUID()
       const incognito = new Extras(dir, session.fromPartition('extras-private'), true)

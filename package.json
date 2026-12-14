@@ -1,7 +1,7 @@
 {
   "name": "vela",
   "productName": "Vela",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Vela — персональный браузер для Windows",
   "main": "dist/main.cjs",
@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "start": "npm run build && electron .",
     "test:ram": "node test/ram.cjs",
-    "test": "npm run typecheck && npm run build && cargo test --release --locked --manifest-path native/Cargo.toml && node test/address.cjs && node test/storage.cjs && node test/protection.cjs && node test/tabs.cjs && node test/extras.cjs && node test/vault.cjs && node test/update.cjs && node test/shell.cjs",
+    "test": "npm run typecheck && npm run build && cargo test --release --locked --manifest-path native/Cargo.toml && node test/integrity.cjs && node test/address.cjs && node test/storage.cjs && node test/protection.cjs && node test/tabs.cjs && node test/extras.cjs && node test/vault.cjs && node test/update.cjs && node test/shell.cjs",
     "dist": "npm run typecheck && npm run build && install-electron && electron-builder --win nsis --x64 --publish never"
   },
   "build": {
@@ -25,13 +25,27 @@
     "afterPack": "./tools/fuses.cjs",
     "electronDist": "node_modules/electron/dist",
     "files": [
-      "dist/**",
+      "dist/main.cjs",
+      "dist/preload.cjs",
+      "dist/app.js",
+      "dist/app.css",
+      "dist/index.html",
+      "dist/vela.node",
+      "dist/vela.svg",
+      "dist/vela.ico",
+      "dist/alpine.jpg",
+      "dist/dusk.jpg",
+      "dist/inter-latin.woff2",
+      "dist/inter-cyrillic.woff2",
+      "dist/Readability.js",
+      "dist/NOTICE.txt",
       "package.json"
     ],
     "directories": {
       "output": "release"
     },
     "win": {
+      "requestedExecutionLevel": "asInvoker",
       "icon": "assets/vela.ico",
       "target": [
         "nsis"
@@ -41,6 +55,8 @@
     "nsis": {
       "oneClick": false,
       "perMachine": false,
+      "allowElevation": false,
+      "packElevateHelper": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "runAfterFinish": false,

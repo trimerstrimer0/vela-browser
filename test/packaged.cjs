@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
+const { createHash } = require('node:crypto')
 const { spawn, spawnSync } = require('node:child_process')
 const http = require('node:http')
 const { once } = require('node:events')
@@ -9,9 +10,42 @@ const { setTimeout: delay } = require('node:timers/promises')
 const { DatabaseSync } = require('node:sqlite')
 const root = path.resolve(__dirname, '..')
 const executable = path.resolve(process.argv[2] || path.join(root, 'release', 'win-unpacked', 'Vela.exe'))
+async function verifyPackage() {
+  const { FuseVersion, FuseV1Options: F, FuseState, getCurrentFuseWire } = await import('@electron/fuses')
+  const wire = await getCurrentFuseWire(executable)
+  assert.equal(wire.version, FuseVersion.V1, 'Unexpected Electron fuse version')
+  for (const fuse of [
+    F.EnableCookieEncryption,
+    F.OnlyLoadAppFromAsar,
+    F.EnableEmbeddedAsarIntegrityValidation,
+  ])
+    assert.equal(wire[fuse], FuseState.ENABLE, 'Expected enabled fuse ' + F[fuse])
+  for (const fuse of [
+    F.RunAsNode,
+    F.EnableNodeOptionsEnvironmentVariable,
+    F.EnableNodeCliInspectArguments,
+    F.GrantFileProtocolExtraPrivileges,
+  ])
+    assert.equal(wire[fuse], FuseState.DISABLE, 'Expected disabled fuse ' + F[fuse])
+  const resources = path.join(path.dirname(executable), 'resources')
+  for (const name of ['elevate.exe', 'default_app.asar'])
+    assert.equal(
+      fs.lstatSync(path.join(resources, name), { throwIfNoEntry: false }),
+      undefined,
+      'Unexpected ' + name,
+    )
+  const digest = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+  assert.equal(
+    digest(path.join(resources, 'app.asar.unpacked', 'dist', 'vela.node')),
+    digest(path.join(root, 'dist', 'vela.node')),
+    'Packaged native module differs from the local build',
+  )
+  console.log('PASS seven Electron fuses, packaged resources and native module SHA-256')
+}
 async function verify() {
   assert.equal(process.platform, 'win32')
   assert.ok(fs.existsSync(executable))
+  await verifyPackage()
   const temp = fs.mkdtempSync(path.join(root, '.packaged-test-'))
   const dir = path.join(temp, 'Profiles', 'default')
   let requested = false,

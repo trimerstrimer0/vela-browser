@@ -27,6 +27,7 @@ import { checkUpdate } from './update'
 import { resolveInput } from './address'
 import { defaults, engines, type Profile, type State, type SavedWindow, type Settings } from '../shared'
 
+if (!app.isReady()) app.enableSandbox()
 app.setName('Vela')
 app.setAppUserModelId('studio.vela.browser')
 const root = join(app.getPath('userData'), 'Profiles')
@@ -75,6 +76,11 @@ function setupProtocol() {
     const u = new URL(request.url),
       file = u.pathname.slice(1)
     if (
+      request.method !== 'GET' ||
+      u.username ||
+      u.password ||
+      u.search ||
+      u.hash ||
       u.host !== 'app' ||
       !/^(index\.html|app\.(js|css)|vela\.svg|alpine\.jpg|dusk\.jpg|inter-(latin|cyrillic)\.woff2)$/.test(
         file,
@@ -83,12 +89,27 @@ function setupProtocol() {
       return new Response(null, { status: 404 })
     try {
       return new Response(new Uint8Array(await readFile(join(__dirname, file))), {
-        headers: { 'Content-Type': types[file.split('.').at(-1)!], 'X-Content-Type-Options': 'nosniff' },
+        headers: {
+          'Content-Type': types[file.split('.').at(-1)!],
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy':
+            "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; worker-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'",
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+        },
       })
     } catch {
       return new Response(null, { status: 404 })
     }
   })
+  // Web pages live in separate partitions. The shell only consumes bundled assets and IPC.
+  session.defaultSession.webRequest.onBeforeRequest(
+    { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
+    (_details, respond) => respond({ cancel: true }),
+  )
+  session.defaultSession.on('will-download', (event) => event.preventDefault())
+  session.defaultSession.setDevicePermissionHandler(() => false)
+  session.defaultSession.setDisplayMediaRequestHandler((_request, reply) => reply(null))
   session.defaultSession.setPermissionCheckHandler(() => false)
   session.defaultSession.setPermissionRequestHandler((_w, _p, cb) => cb(false))
 }
@@ -146,6 +167,7 @@ class Space {
   get library() {
     return (this.cached ??= this.store.data())
   }
+  confirmingImport = false
   importing?: Promise<unknown>
   downloadsChanged() {
     if (!this.cached) return this.changed()
@@ -240,6 +262,10 @@ class Shell {
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
+        nodeIntegrationInWorker: false,
+        nodeIntegrationInSubFrames: false,
+        navigateOnDragDrop: false,
+        allowRunningInsecureContent: false,
         webviewTag: false,
         webSecurity: true,
         preload: join(__dirname, 'preload.cjs'),
@@ -252,6 +278,8 @@ class Shell {
     const ui = win.webContents
     ui.setWindowOpenHandler(() => ({ action: 'deny' }))
     ui.on('will-navigate', (e) => e.preventDefault())
+    ui.on('will-frame-navigate', (e) => e.preventDefault())
+    ui.on('will-redirect', (e) => e.preventDefault())
     ui.on('will-attach-webview', (e) => e.preventDefault())
     ui.on('before-input-event', (e, i) => {
       if (this.shortcut(i)) e.preventDefault()
@@ -595,6 +623,15 @@ class Shell {
       if (!web) throw new Error('Сначала откройте сайт.')
       return web
     }
+    const settingsActive = (section: string) =>
+      !s.priv &&
+      !s.released &&
+      !win.isDestroyed() &&
+      win.isVisible() &&
+      win.isFocused() &&
+      t.showingSettings(section)
+    if (['install', 'removeExt', 'key', 'update'].includes(name) && !settingsActive('extra'))
+      throw new Error('Откройте дополнительные настройки обычного профиля.')
     switch (name) {
       case 'init':
         this.ready = true
@@ -783,13 +820,65 @@ class Shell {
           return { error: 'locked' }
         return s.vault.request(win.id, a)
       }
-      case 'browserProfiles':
-        if (s.priv) return []
-        return browserProfiles()
+      case 'browserProfiles': {
+        if (!settingsActive('profiles')) return []
+        const found = await browserProfiles()
+        return settingsActive('profiles') ? found : []
+      }
       case 'importBrowser': {
-        if (s.priv || s.released) throw new Error('Откройте обычный профиль для импорта.')
-        if (s.importing) throw new Error('Дождитесь завершения импорта.')
-        const job = db.importBrowser(string(a.profile, 64), a.bookmarks === true, a.history === true)
+        if (!settingsActive('profiles')) throw new Error('Откройте раздел «Профили» для импорта.')
+        if (s.importing || s.confirmingImport) throw new Error('Дождитесь завершения импорта.')
+        const id = string(a.profile, 64),
+          bookmarks = a.bookmarks === true,
+          history = a.history === true
+        const en = p.language === 'en'
+        const cancelled = { error: en ? 'Import cancelled.' : 'Импорт отменён.' }
+        s.confirmingImport = true
+        try {
+          const source = (await browserProfiles()).find((item) => item.id === id)
+          if (
+            !source ||
+            (!bookmarks && !history) ||
+            (bookmarks && !source.bookmarks) ||
+            (history && !source.history)
+          )
+            throw new Error(
+              en
+                ? 'Update the profile list and select available data.'
+                : 'Обновите список профилей и выберите доступные данные.',
+            )
+          if (!settingsActive('profiles')) return cancelled
+          const types = [
+            bookmarks && (en ? 'Bookmarks' : 'Закладки'),
+            history && (en ? 'Browsing history' : 'История посещений'),
+          ]
+            .filter(Boolean)
+            .join(', ')
+          const display = (name: string) => name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').slice(0, 80)
+          const { response } = await dialog.showMessageBox(win, {
+            type: 'question',
+            title: 'Vela',
+            buttons: en ? ['Cancel', 'Import'] : ['Отмена', 'Импортировать'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            message: en ? 'Import data into Vela?' : 'Перенести данные в Vela?',
+            detail:
+              source.browser +
+              ' · ' +
+              display(source.name) +
+              ' → Vela · ' +
+              display(s.profile.name) +
+              '\n' +
+              types +
+              '\n\n' +
+              (en ? 'Passwords and cookies will not be imported.' : 'Пароли и cookies не переносятся.'),
+          })
+          if (response !== 1 || !settingsActive('profiles')) return cancelled
+        } finally {
+          s.confirmingImport = false
+        }
+        const job = db.importBrowser(id, bookmarks, history)
         s.importing = job
         try {
           return await job

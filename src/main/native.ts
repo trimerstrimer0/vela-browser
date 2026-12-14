@@ -1,8 +1,9 @@
-import { join } from 'node:path'
+import { verifiedCore } from './core-integrity'
 import type { Suggestion, BrowserProfile, ImportResult } from '../shared'
 
-// Main process only. Production and isolated test bundles resolve the same binary.
-const core = require(join(__dirname, '..', 'dist', 'vela.node'))
+declare const __VELA_NATIVE_SHA256__: string
+const expected = typeof __VELA_NATIVE_SHA256__ === 'undefined' ? undefined : __VELA_NATIVE_SHA256__
+const core = require(verifiedCore(__dirname, expected))
 export class NativeStore {
   private readonly db
   constructor(dir: string, privateMode: boolean) {

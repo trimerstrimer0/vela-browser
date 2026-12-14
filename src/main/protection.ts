@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   dialog,
   shell,
+  WebContentsView,
   type DownloadItem,
   type Session,
   type WebContents,
@@ -16,7 +17,32 @@ import type { Store } from './store'
 
 function webOrigin(input: string) {
   const url = URL.parse(input)
-  return url && /^https?:$/.test(url.protocol) ? url.origin : ''
+  return url && /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.origin : ''
+}
+function trustedOrigin(origin: string) {
+  const url = URL.parse(origin)
+  if (!url) return false
+  if (url.protocol === 'https:') return true
+  // URL normalizes IPv4 literals before this check. Never infer trust from DNS.
+  return url.protocol === 'http:' && /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/.test(url.hostname)
+}
+function currentOrigin(wc: WebContents, origin: string) {
+  if (wc.isDestroyed() || !trustedOrigin(origin)) return false
+  try {
+    return wc.mainFrame.origin === origin && webOrigin(wc.getURL()) === origin
+  } catch {
+    return false // The frame can detach during a navigation.
+  }
+}
+function permissionWindow(wc: WebContents) {
+  // A tab is a WebContentsView. Never present its prompt on another focused window.
+  return BrowserWindow.getAllWindows().find(
+    (w) =>
+      w.webContents === wc ||
+      w.contentView.children.some(
+        (v) => v instanceof WebContentsView && v.webContents === wc && v.getVisible(),
+      ),
+  )
 }
 type Request = Electron.OnBeforeSendHeadersListenerDetails | Electron.OnHeadersReceivedListenerDetails
 function thirdParty(details: Request) {
@@ -43,12 +69,31 @@ const permissionNames: Record<string, string> = {
   'screen-wake-lock': 'управлению спящим режимом экрана',
   'local-fonts': 'локальным шрифтам',
 }
-const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
+const reserved = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i
 const automatic =
   /^\.(?:avif|bmp|gif|jpeg|jpg|png|webp|heic|tiff?|wav|mp3|ogg|flac|m4a|aac|mp4|mov|webm|mkv|txt|md|csv|json|pdf|zip|7z|rar|gz|tar|bz2|epub)$/i
+const embeddedProgram =
+  /\.(?:exe|msi|msix|msp|com|bat|cmd|scr|pif|cpl|ps1|vbs?|vbe|ws[fh]|jse?|hta|lnk|url|reg|jar|dll|chm|scf|appx)\s*\./i
+const activeContent =
+  /^(?:application\/(?:vnd\.microsoft\.portable-executable|x-msdownload|x-dosexec|x-msdos-program|x-msi|x-sh|xhtml\+xml|(?:x-)?javascript)|text\/(?:html|javascript)|image\/svg\+xml)(?:$|;)/i
+function automaticDownload(item: DownloadItem, name: string) {
+  if (name !== item.getFilename() || !automatic.test(extname(name)) || activeContent.test(item.getMimeType()))
+    return false
+  // Chromium may already have replaced Unicode control marks in the suggested name.
+  const header = item.getContentDisposition()
+  if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(header)) return false
+  if (/filename\*\s*=/i.test(header) && header.includes('%')) {
+    try {
+      if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(decodeURIComponent(header))) return false
+    } catch {
+      return false
+    }
+  }
+  return !embeddedProgram.test(name.normalize('NFKC'))
+}
 function safeName(raw: string) {
   const name = basename(raw)
-    .replace(/[\\/\x00-\x1f<>:"|?*\u202a-\u202e\u2066-\u2069]/g, '_')
+    .replace(/[\\/<>:"|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '_')
     .replace(/[. ]+$/, '')
     .trim()
   const suffix = extname(name)
@@ -88,7 +133,7 @@ type Transfer = {
 /** Install once per Chromium session, shared by every window in the same profile. */
 export class Protection {
   private readonly active = new Map<string, Transfer>()
-  private readonly prompts = new Map<string, number>()
+  private readonly prompts = new Map<string, { owner: number; controller: AbortController }>()
   private readonly mediaGrants = new Map<WebContents, () => void>()
   private disposed = false
   constructor(
@@ -124,26 +169,55 @@ export class Protection {
     ses.setDisplayMediaRequestHandler((_request, reply) => reply(null))
     ses.setPermissionCheckHandler((wc, kind, requestingOrigin, details) => {
       const origin = webOrigin(requestingOrigin || details.requestingUrl || '')
-      if (!origin || !Object.hasOwn(permissionNames, kind) || !wc || wc.isDestroyed()) return false
-      if (origin !== webOrigin(wc.getURL()) && kind !== 'fullscreen') return false
+      if (
+        this.disposed ||
+        !wc ||
+        !Object.hasOwn(permissionNames, kind) ||
+        !details.isMainFrame ||
+        !currentOrigin(wc, origin) ||
+        (details.requestingUrl !== undefined && webOrigin(details.requestingUrl) !== origin) ||
+        (details.embeddingOrigin !== undefined && webOrigin(details.embeddingOrigin) !== origin) ||
+        (details.securityOrigin !== undefined && webOrigin(details.securityOrigin) !== origin)
+      )
+        return false
       const allowed = this.allowed(origin, kind) ?? false
       if (allowed && kind === 'media') this.holdMedia(wc)
       return allowed
     })
     ses.setPermissionRequestHandler((wc, kind, callback, details) => {
       const origin = webOrigin(details.requestingUrl)
-      if (!origin || !Object.hasOwn(permissionNames, kind) || !wc || wc.isDestroyed())
+      if (
+        this.disposed ||
+        !wc ||
+        !Object.hasOwn(permissionNames, kind) ||
+        !details.isMainFrame ||
+        !currentOrigin(wc, origin) ||
+        ('securityOrigin' in details &&
+          details.securityOrigin !== undefined &&
+          webOrigin(details.securityOrigin) !== origin)
+      )
         return callback(false)
-      if (origin !== webOrigin(wc.getURL()) && kind !== 'fullscreen') return callback(false)
       const choice = this.allowed(origin, kind)
       if (choice !== undefined) {
         if (choice && kind === 'media') this.holdMedia(wc)
         return callback(choice)
       }
       const key = origin + '|' + kind
-      if (this.prompts.has(key) || this.disposed) return callback(false)
-      this.prompts.set(key, wc.id)
+      const parent = permissionWindow(wc)
+      if (!parent || this.prompts.has(key)) return callback(false)
+      for (const prompt of this.prompts.values()) if (prompt.owner === wc.id) return callback(false)
+      const controller = new AbortController()
+      const cancel = () => controller.abort()
+      const navigate = (event: Electron.WebContentsDidStartNavigationEventParams) => {
+        if (event.isMainFrame && !event.isSameDocument) cancel()
+      }
+      this.prompts.set(key, { owner: wc.id, controller })
+      wc.on('did-start-navigation', navigate)
+      wc.once('did-navigate', cancel)
+      wc.once('destroyed', cancel)
+      wc.once('render-process-gone', cancel)
       const options: Electron.MessageBoxOptions = {
+        signal: controller.signal,
         type: 'question',
         title: 'Vela',
         message: 'Разрешить доступ к ' + permissionNames[kind] + '?',
@@ -153,19 +227,32 @@ export class Protection {
         cancelId: 2,
         noLink: true,
       }
-      const parent = BrowserWindow.fromWebContents(wc) || BrowserWindow.getFocusedWindow()
-      const request = parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)
-      void request
+      void Promise.resolve()
+        .then(() => dialog.showMessageBox(parent, options))
         .then(({ response }) => {
-          if (this.disposed || wc.isDestroyed() || origin !== webOrigin(wc.getURL()) || response === 2)
+          if (
+            this.disposed ||
+            controller.signal.aborted ||
+            !currentOrigin(wc, origin) ||
+            permissionWindow(wc) !== parent ||
+            this.allowed(origin, kind) !== undefined ||
+            (response !== 0 && response !== 1)
+          )
             return false
-          this.permission(origin, kind, response === 1)
+          this.store.setDecision(origin, kind, response === 1)
+          this.changed()
           if (response === 1 && kind === 'media') this.holdMedia(wc)
           return response === 1
         })
         .catch(() => false)
+        .finally(() => {
+          wc.off('did-start-navigation', navigate)
+          wc.off('did-navigate', cancel)
+          wc.off('destroyed', cancel)
+          wc.off('render-process-gone', cancel)
+          this.prompts.delete(key)
+        })
         .then(callback)
-        .finally(() => this.prompts.delete(key))
     })
     ses.on('will-download', this.start)
   }
@@ -183,16 +270,16 @@ export class Protection {
     wc.once('destroyed', release)
   }
   canSleep(wc: WebContents): boolean {
-    if (this.disposed || wc.isDestroyed() || wc.session !== this.ses || this.mediaGrants.has(wc))
-      return false
-    for (const owner of this.prompts.values()) if (owner === wc.id) return false
+    if (this.disposed || wc.isDestroyed() || wc.session !== this.ses || this.mediaGrants.has(wc)) return false
+    for (const { owner } of this.prompts.values()) if (owner === wc.id) return false
     for (const transfer of this.active.values()) if (transfer.ownerId === wc.id) return false
-    return this.store.decision(webOrigin(wc.getURL()), 'media') !== true
+    const origin = webOrigin(wc.getURL())
+    return !trustedOrigin(origin) || this.store.decision(origin, 'media') !== true
   }
   private allowed(origin: string, permission: string): boolean | undefined {
     const decision = this.store.decision(origin, permission)
     if (decision !== undefined) return decision
-    if (permission === 'fullscreen' || permission === 'clipboard-sanitized-write') return true
+    if (permission === 'fullscreen') return true
     return this.store.settings().permissions === 'deny' ? false : undefined
   }
   permission(input: string, permission: string, allow: boolean | null) {
@@ -204,6 +291,9 @@ export class Protection {
     ) {
       throw new Error('Проверьте адрес сайта и тип разрешения.')
     }
+    if (allow && !trustedOrigin(origin))
+      throw new Error('Для выдачи разрешений требуется HTTPS или локальный адрес.')
+    this.prompts.get(origin + '|' + permission)?.controller.abort()
     this.store.setDecision(origin, permission, allow)
     this.changed()
   }
@@ -211,7 +301,7 @@ export class Protection {
     if (this.disposed) return event.preventDefault()
     const prefs = this.store.settings()
     const name = safeName(item.getFilename())
-    const ext = extname(name)
+    const autoSave = automaticDownload(item, name)
     let target: ReturnType<typeof reserveTarget> | undefined
     let path = ''
     try {
@@ -221,10 +311,10 @@ export class Protection {
       if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory())
         throw new Error('Выберите папку загрузок в настройках.')
       target = reserveTarget(dir, name)
-      if (prefs.askDownloadLocation || !automatic.test(ext)) {
+      if (prefs.askDownloadLocation || !autoSave) {
         item.setSaveDialogOptions({
           defaultPath: target.path,
-          title: automatic.test(ext) ? 'Сохранить файл' : 'Проверьте источник перед сохранением файла',
+          title: autoSave ? 'Сохранить файл' : 'Проверьте источник перед сохранением файла',
         })
       } else {
         path = target.path
@@ -308,7 +398,10 @@ export class Protection {
   async clear(types: string[]) {
     const dataTypes: NonNullable<Electron.ClearDataOptions['dataTypes']> = []
     if (types.includes('history')) this.store.clearHistory()
-    if (types.includes('permissions')) this.store.clearPermissions()
+    if (types.includes('permissions')) {
+      for (const { controller } of this.prompts.values()) controller.abort()
+      this.store.clearPermissions()
+    }
     if (types.includes('downloads')) {
       this.store.clearDownloads()
       dataTypes.push('downloads')
@@ -338,6 +431,7 @@ export class Protection {
   dispose() {
     if (this.disposed) return
     this.disposed = true
+    for (const { controller } of this.prompts.values()) controller.abort()
     this.prompts.clear()
     for (const release of this.mediaGrants.values()) release()
     this.ses.off('will-download', this.start)

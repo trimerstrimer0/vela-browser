@@ -27,7 +27,7 @@ if (!process.versions.electron) {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
   }
 } else {
-  const { app, BrowserWindow, dialog, session } = require('electron')
+  const { app, BrowserWindow, WebContentsView, dialog, session } = require('electron')
   const dir = process.argv[2]
   const downloads = path.join(dir, 'Загрузки')
   fs.mkdirSync(downloads)
@@ -78,8 +78,17 @@ if (!process.versions.electron) {
           res.write(('fixture ' + req.url.slice('/parallel/'.length)).padEnd(65536))
           pending.push(res)
         } else if (req.url.startsWith('/prompt/')) {
-          res.setHeader('Content-Disposition', 'attachment; filename="sample.' + req.url.slice(8) + '"')
-          res.setHeader('Content-Type', 'application/octet-stream')
+          const ext = req.url.slice(8)
+          res.setHeader(
+            'Content-Disposition',
+            ext === 'bidi'
+              ? "attachment; filename*=UTF-8''sample%E2%80%AEtxt.pdf"
+              : 'attachment; filename="sample.' + ext + '"',
+          )
+          res.setHeader(
+            'Content-Type',
+            ext === 'jpg' ? 'application/x-msdownload' : 'application/octet-stream',
+          )
           res.end('plain fixture')
         } else if (req.url === '/file') {
           res.writeHead(200, {
@@ -131,6 +140,22 @@ if (!process.versions.electron) {
       assert.equal(store.decision(url, 'notifications'), undefined)
       assert.throws(() => manager.permission('file:///tmp', 'media', true))
       assert.throws(() => manager.permission(url, 'openExternal', true))
+      for (const origin of [
+        'http://example.test',
+        'http://localhost.example.test',
+        'http://127.1.2.3.example.test',
+        'http://192.168.0.1',
+      ]) {
+        assert.throws(() => manager.permission(origin, 'media', true), /HTTPS/)
+        manager.permission(origin, 'media', false)
+        assert.equal(store.decision(origin, 'media'), false)
+        manager.permission(origin, 'media', null)
+      }
+      for (const origin of ['http://localhost', 'http://127.1.2.3', 'http://[::1]', 'https://example.test']) {
+        manager.permission(origin, 'notifications', true)
+        assert.equal(store.decision(origin, 'notifications'), true)
+        manager.permission(origin, 'notifications', null)
+      }
       console.log('PASS persistent Chromium permissions, revocation and invalid inputs')
       assert.equal(manager.canSleep(web), true)
       // Exercise a real pending permission request without interacting with a native dialog.
@@ -150,6 +175,61 @@ if (!process.versions.electron) {
       } finally {
         dialog.showMessageBox = show
       }
+      manager.permission(url, 'notifications', null)
+      // Use a real tab view, as in Vela. A new document on the same origin must
+      // never receive a permission from the previous document's dialog.
+      const view = new WebContentsView({ webPreferences: { session: ses, sandbox: true } })
+      win.contentView.addChildView(view)
+      const tab = view.webContents
+      let promptOptions, owner
+      dialog.showMessageBox = (parent, options) =>
+        new Promise((resolve) => {
+          owner = parent
+          promptOptions = options
+          respond = resolve
+        })
+      try {
+        await tab.loadURL(url + '/first')
+        const before = tab.listenerCount('did-start-navigation')
+        for (const test of ['navigate', 'clear', 'hide']) {
+          respond = undefined
+          await tab.executeJavaScript('void Notification.requestPermission()', true)
+          await wait(() => !!respond)
+          assert.equal(owner, win)
+          assert.equal(promptOptions.signal.aborted, false)
+          assert.equal(manager.canSleep(tab), false)
+          if (test === 'navigate') await tab.loadURL(url + '/different')
+          if (test === 'clear') await manager.clear(['permissions'])
+          if (test === 'hide') view.setVisible(false)
+          else assert.equal(promptOptions.signal.aborted, true)
+          respond({ response: 1 })
+          await wait(() => manager.canSleep(tab))
+          assert.equal(store.decision(url, 'notifications'), undefined)
+          assert.equal(tab.listenerCount('did-start-navigation'), before)
+        }
+        respond = undefined
+        assert.equal(await tab.executeJavaScript('Notification.requestPermission()', true), 'denied')
+        assert.equal(respond, undefined)
+        view.setVisible(true)
+        const accepted = tab.executeJavaScript('Notification.requestPermission()', true)
+        await wait(() => !!respond)
+        respond({ response: 1 })
+        assert.equal(await accepted, 'granted')
+        assert.equal(store.decision(url, 'notifications'), true)
+        const childPermission = await tab.executeJavaScript(
+          'new Promise(resolve => { const f=document.createElement("iframe");' +
+            'f.onload=()=>resolve(f.contentWindow.Notification.permission);f.src="/embedded";document.body.append(f) })',
+        )
+        assert.equal(childPermission, 'denied')
+        manager.permission(url, 'notifications', null)
+      } finally {
+        dialog.showMessageBox = show
+        win.contentView.removeChildView(view)
+        tab.close()
+      }
+      console.log(
+        'PASS secure permission origins, real tab ownership, hidden and embedded documents, stale dialogs',
+      )
       // Query a stored grant only. No camera or microphone device is opened.
       manager.permission(url, 'media', true)
       assert.equal(manager.canSleep(web), false)
@@ -186,8 +266,7 @@ if (!process.versions.electron) {
             JSON.stringify(origin + '/cookie/' + value) +
             ', {credentials:"include"}).then(r=>r.text())',
         )
-      const storedProbe = async (origin) =>
-        (await ses.cookies.get({ url: origin, name: 'probe' }))[0]?.value
+      const storedProbe = async (origin) => (await ses.cookies.get({ url: origin, name: 'probe' }))[0]?.value
       store.set({ blockCookies: false })
       assert.equal(await cookieProbe(third, 'before'), '')
       assert.equal(await storedProbe(third), 'before')
@@ -239,10 +318,11 @@ if (!process.versions.electron) {
       for (const response of pending) response.end()
       await wait(() => parallel().every((d) => d.state === 'completed'))
       assert.equal(fs.readFileSync(path.join(downloads, 'report.txt'), 'utf8'), 'keep')
-      assert.deepEqual(
-        names.map((n) => fs.readFileSync(path.join(downloads, n), 'utf8').trimEnd()).sort(),
-        ['fixture one', 'fixture three', 'fixture two'],
-      )
+      assert.deepEqual(names.map((n) => fs.readFileSync(path.join(downloads, n), 'utf8').trimEnd()).sort(), [
+        'fixture one',
+        'fixture three',
+        'fixture two',
+      ])
       other.destroy()
       otherManager.dispose()
       upgraded.set({ askDownloadLocation: true })
@@ -267,15 +347,21 @@ if (!process.versions.electron) {
         web.downloadURL(url + '/prompt/' + ext)
         await wait(() => store.downloads().some((d) => d.path === destination && d.state === 'completed'))
         assert.equal(options.title, expectedTitle)
-        assert.equal(options.defaultPath, path.join(downloads, 'sample.' + ext))
+        if (ext === 'bidi') {
+          assert.equal(path.dirname(options.defaultPath), downloads)
+          assert.doesNotMatch(options.defaultPath, /\p{Cf}/u)
+        } else assert.equal(options.defaultPath, path.join(downloads, 'sample.' + ext))
         assert.equal(fs.readFileSync(destination, 'utf8'), 'plain fixture')
       }
-      await prompt('exe', 'Проверьте источник перед сохранением файла')
+      for (const ext of ['exe', 'exe.txt', 'cmd.zip', 'jpg', 'bidi'])
+        await prompt(ext, 'Проверьте источник перед сохранением файла')
       store.set({ askDownloadLocation: true })
       await prompt('txt', 'Сохранить файл')
       store.set({ askDownloadLocation: false, downloadDir: dir })
       store.clearDownloads()
-      console.log('PASS warning for executable names and optional save dialog for ordinary files')
+      console.log(
+        'PASS warnings for executable names, double extensions, active content, directional controls and optional save dialog',
+      )
       const first = () => store.data().downloads[0]
       const beforeDownload = changes
       fs.writeFileSync(path.join(dir, 'sample.txt'), 'original')
@@ -301,9 +387,7 @@ if (!process.versions.electron) {
       assert.equal(first().id, id)
       assert.equal(changes, beforeDownload)
       assert.ok(downloadChanges >= 7)
-      console.log(
-        'PASS real Chromium downloads, collision handling, pause, resume, cancellation and removal',
-      )
+      console.log('PASS real Chromium downloads, collision handling, pause, resume, cancellation and removal')
       await manager.clear(['cookies', 'cache', 'permissions', 'downloads', 'history'])
       assert.equal(changes, beforeDownload + 1)
       assert.equal((await ses.cookies.get({ url })).length, 0)
