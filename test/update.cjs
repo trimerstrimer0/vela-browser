@@ -50,6 +50,7 @@ async function test() {
     response = 1
   globalThis.velaElectronTest = {
     app: { getVersion: () => version, getPath: () => tmp },
+    shell: { showItemInFolder: (file) => assert.equal(file, saved) },
     dialog: {
       showMessageBox: async () => {
         confirmations++
@@ -81,7 +82,7 @@ async function test() {
     alias: { electron: mock },
     outfile: join(root, 'update.cjs'),
   })
-  const { checkUpdate } = require(join(root, 'update.cjs'))
+  const { checkUpdate, checkOfficial } = require(join(root, 'update.cjs'))
   await assert.rejects(checkUpdate(win, 'http://example.invalid/'))
   await assert.rejects(checkUpdate(win, 'https://user@example.invalid/'))
   assert.equal(requests, 0)
@@ -117,6 +118,129 @@ async function test() {
   assert.deepEqual(readFileSync(saved), data)
   if (process.platform === 'win32') assert.match(readFileSync(saved + ':Zone.Identifier', 'utf8'), /ZoneId=3/)
   assert.equal(win.listenerCount('closed'), 0)
+
+  for (const failure of ['interrupt', 'close']) {
+    global.fetch = async (input) => {
+      if (String(input) === source) return Response.json(signed)
+      let first = true
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (first) {
+              first = false
+              controller.enqueue(data.subarray(0, 400))
+            } else if (failure === 'interrupt') controller.error(new Error('connection interrupted'))
+            else {
+              win.emit('closed')
+              controller.enqueue(data.subarray(400))
+              controller.close()
+            }
+          },
+        }),
+      )
+    }
+    writeFileSync(saved, 'keep existing file')
+    await assert.rejects(
+      checkUpdate(win, source),
+      failure === 'interrupt' ? /interrupted/ : { name: 'AbortError' },
+    )
+    assert.equal(readFileSync(saved, 'utf8'), 'keep existing file')
+    assert.equal(readdirSync(tmp).filter((file) => file.endsWith('.part')).length, 0)
+    assert.equal(win.listenerCount('closed'), 0)
+  }
+  console.log(
+    'PASS interrupted stream and closed window preserve destination, clean temp files and listeners',
+  )
+
+  const gh = 'https://github.com/trimerstrimer0/vela-browser/releases/'
+  const api = 'https://api.github.com/repos/trimerstrimer0/vela-browser/releases/latest'
+  const base = gh + 'download/v1.10.1/'
+  const officialExe = 'Vela-Setup-1.10.1-x64.exe'
+  const cdn = 'https://release-assets.githubusercontent.com/github-production-release-asset/test?exp=example'
+  const officialJson = join(tmp, 'vela-update.json')
+  run(exe, base + officialExe, key, officialJson)
+  const official = JSON.parse(readFileSync(officialJson, 'utf8'))
+  let responseManifest = official
+  let target = cdn
+  let fetched = 0
+  let metadata = {
+    draft: false,
+    prerelease: false,
+    tag_name: 'v1.10.1',
+    html_url: gh + 'tag/v1.10.1',
+    assets: ['vela-update.json', officialExe].map((name) => ({
+      name,
+      state: 'uploaded',
+      browser_download_url: base + name,
+    })),
+  }
+  global.fetch = async (input, options) => {
+    assert.equal(options.credentials, 'omit')
+    assert.equal(options.referrerPolicy, 'no-referrer')
+    assert.deepEqual(Object.keys(options.headers), ['User-Agent'])
+    const uri = String(input)
+    if (uri === api) {
+      assert.equal(options.redirect, 'error')
+      return Response.json(metadata)
+    }
+    if (uri === base + 'vela-update.json' || uri === base + officialExe) {
+      assert.equal(options.redirect, 'manual')
+      const location = target + (uri.endsWith('.exe') ? '&file=exe' : '')
+      return new Response(null, { status: 302, headers: { location } })
+    }
+    assert.equal(options.redirect, 'error')
+    if (uri === cdn) return Response.json(responseManifest)
+    assert.equal(uri, cdn + '&file=exe')
+    fetched++
+    return new Response(data)
+  }
+  const query = () => checkOfficial(new AbortController().signal)
+  const complete = metadata
+  for (const invalid of [
+    { draft: true },
+    { prerelease: true },
+    { html_url: 'https://other.invalid' },
+    { tag_name: 'v2.0.0-beta', html_url: gh + 'tag/v2.0.0-beta' },
+  ]) {
+    metadata = { ...complete, ...invalid }
+    await assert.rejects(query())
+  }
+  metadata = { ...complete, assets: [] }
+  assert.deepEqual(await query(), { phase: 'unsigned', version: '1.10.1' })
+  metadata = complete
+  version = '1.10.1'
+  assert.deepEqual(await query(), { phase: 'current' })
+  version = '1.10.2'
+  assert.deepEqual(await query(), { phase: 'current' })
+  version = '1.9.2'
+  for (target of [
+    'https://other.invalid/file',
+    'https://release-assets.githubusercontent.com.fake.invalid/file',
+    'http://release-assets.githubusercontent.com/file',
+  ])
+    await assert.rejects(query(), /адрес загрузки/)
+  target = cdn
+  responseManifest = signed
+  await assert.rejects(query(), /не соответствует/)
+  responseManifest = { ...official, signature: 'bad' }
+  await assert.rejects(query(), /подпись/)
+  responseManifest = official
+  assert.deepEqual(await query(), { phase: 'available', version: '1.10.1' })
+  await assert.rejects(checkUpdate(win, '', '1.10.0'), /изменился/)
+  response = 0
+  assert.match(await checkUpdate(win, '', '1.10.1'), /отменена/)
+  assert.equal(fetched, 0)
+  response = 1
+  assert.match(await checkUpdate(win, '', '1.10.1'), /загружена/)
+  assert.equal(fetched, 1)
+  assert.deepEqual(readFileSync(saved), data)
+  global.fetch = async () => new Response('x'.repeat(262145))
+  await assert.rejects(query(), /превышает/)
+  global.fetch = async () => new Response(null, { status: 403 })
+  await assert.rejects(query(), /403/)
+  console.log(
+    'PASS GitHub stable feed, asset restrictions, signed release binding, consent, network failures and limits',
+  )
   console.log(
     'PASS update signing, HTTPS, signature, versions, cancellation, size and SHA-256, atomic save and cleanup',
   )

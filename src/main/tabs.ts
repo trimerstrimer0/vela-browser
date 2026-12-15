@@ -69,9 +69,24 @@ const clean = (value: string) =>
     .toWellFormed()
 const clampZoom = (percent: number) => Math.max(25, Math.min(500, Math.round(percent) || 100))
 const separator: MenuItemConstructorOptions = { type: 'separator' }
+const settingsSections = new Set([
+  'appearance',
+  'search',
+  'home',
+  'tabs',
+  'privacy',
+  'security',
+  'downloads',
+  'keys',
+  'language',
+  'profiles',
+  'storage',
+  'extra',
+  'updates',
+])
 const sectionId = (value?: string) => {
   const id = typeof value === 'string' ? value.replace(/^settings\//, '') : ''
-  return /^[a-z][a-z0-9-]{0,31}$/.test(id) ? id : undefined
+  return settingsSections.has(id) ? id : undefined
 }
 
 // The only value returned from the isolated world is a boolean. No field contents,
@@ -841,9 +856,6 @@ export class Tabs {
 
   showingSettings(section: string) {
     return this.selected?.data.internal === 'settings' && this.selected.data.section === section
-  }
-  showingPasswords() {
-    return this.showingSettings('passwords')
   }
   snapshot(persist = false): SavedWindow {
     const pages = persist ? this.pages.filter((p) => p.canRestore()) : this.pages

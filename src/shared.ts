@@ -118,13 +118,20 @@ export const defaults = {
   endpoint: '',
   model: '',
   updateUrl: '',
+  autoCheckUpdates: true,
 }
 export type Settings = typeof defaults
 export interface Profile {
   id: string
   name: string
 }
+export type UpdateStatus = {
+  phase: 'idle' | 'checking' | 'current' | 'available' | 'unsigned' | 'error'
+  checkedAt?: number
+  version?: string
+}
 export type State = SavedWindow & {
+  updates?: UpdateStatus
   library: Library
   settings: Settings
   privateMode: boolean

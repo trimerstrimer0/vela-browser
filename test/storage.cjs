@@ -56,6 +56,8 @@ async function run() {
     const { Store } = require(entry)
     const legacyDir = path.join(testDir, 'профиль 1.0')
     legacyProfile(legacyDir)
+    const legacyMarker = path.join(legacyDir, 'accounts.vault')
+    fs.writeFileSync(legacyMarker, 'synthetic data', { flag: 'wx' })
     const oldWindow = new DatabaseSync(path.join(legacyDir, 'vela.sqlite'))
     const damaged = [
       {
@@ -83,6 +85,8 @@ async function run() {
     })
     assert.equal(legacy.settings().engine, 'Bing')
     assert.equal(legacy.settings().restore, true)
+    assert.equal(legacy.settings().autoCheckUpdates, true)
+    assert.equal(fs.readFileSync(legacyMarker, 'utf8'), 'synthetic data')
     assert.equal(legacy.settings().unknown, undefined)
     assert.equal(legacy.settings().maxLiveTabs, 5)
     assert.deepEqual(legacy.history('СТАТЬЯ'), initial.history)
@@ -189,7 +193,15 @@ async function run() {
     assert.equal(seed.length, 6)
     assert.equal(seed.filter((row) => row.sidebar).length, 3)
     s.removeBookmark(seed[0].id)
-    s.set({ theme: 'light', restore: false, engine: 'Bing', sleepMinutes: 2, bogus: 'no' })
+    assert.ok(!fs.existsSync(path.join(dbDir, 'accounts.vault')))
+    s.set({
+      theme: 'light',
+      autoCheckUpdates: false,
+      restore: false,
+      engine: 'Bing',
+      sleepMinutes: 2,
+      bogus: 'no',
+    })
     s.set({ restore: 'oops!' })
     assert.equal(s.settings().restore, false)
     assert.equal(s.settings().bogus, undefined)
@@ -249,6 +261,8 @@ async function run() {
     assert.deepEqual(s.session(), windows)
     assert.equal(s.settings().engine, 'Bing')
     assert.equal(s.settings().theme, 'light')
+    assert.equal(s.settings().autoCheckUpdates, false)
+    console.log('PASS update preference persisted, old marker unchanged, new profile has no vault')
     assert.equal(s.data().history.length, 2)
     assert.equal(s.data().notes[0].text, 'Два')
     assert.equal(s.data().downloads[0].state, 'interrupted')

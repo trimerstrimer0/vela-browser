@@ -9,7 +9,11 @@ const { once } = require('node:events')
 const { setTimeout: delay } = require('node:timers/promises')
 const { DatabaseSync } = require('node:sqlite')
 const root = path.resolve(__dirname, '..')
-const executable = path.resolve(process.argv[2] || path.join(root, 'release', 'win-unpacked', 'Vela.exe'))
+const staticOnly = process.argv.includes('--static-only')
+const executable = path.resolve(
+  process.argv.slice(2).find((arg) => arg !== '--static-only') ||
+    path.join(root, 'release', 'win-unpacked', 'Vela.exe'),
+)
 async function verifyPackage() {
   const { FuseVersion, FuseV1Options: F, FuseState, getCurrentFuseWire } = await import('@electron/fuses')
   const wire = await getCurrentFuseWire(executable)
@@ -46,6 +50,26 @@ async function verify() {
   assert.equal(process.platform, 'win32')
   assert.ok(fs.existsSync(executable))
   await verifyPackage()
+  if (staticOnly) {
+    const { extractFile } = await import('@electron/asar')
+    const archive = path.join(path.dirname(executable), 'resources', 'app.asar')
+    const pkg = JSON.parse(extractFile(archive, 'package.json').toString('utf8'))
+    assert.equal(pkg.version, require('../package.json').version)
+    for (const name of ['main.cjs', 'app.js', 'preload.cjs', 'app.css']) {
+      const compiled = extractFile(archive, 'dist/' + name)
+      assert.deepEqual(compiled, fs.readFileSync(path.join(root, 'dist', name)))
+      assert.doesNotMatch(
+        compiled.toString('utf8'),
+        /accounts[.]vault|vaultLocked|vaultUnlock|settings[/]passwords|vaultList/,
+      )
+    }
+    assert.ok(extractFile(archive, 'dist/main.cjs').includes('vela-update.json'))
+    assert.ok(extractFile(archive, 'dist/app.js').includes('autoCheckUpdates'))
+    console.log(
+      'PASS ASAR version, UI, main process, update monitor and absence of vault handlers. No application launched.',
+    )
+    return
+  }
   const temp = fs.mkdtempSync(path.join(root, '.packaged-test-'))
   const dir = path.join(temp, 'Profiles', 'default')
   let requested = false,
@@ -68,6 +92,7 @@ async function verify() {
     })
     const { Store } = require(entry),
       store = new Store(dir, false)
+    store.set({ autoCheckUpdates: false })
     store.saveSession([{ active: 'fixture', tabs: [{ title: 'Test', id: 'fixture', pinned: false, url }] }])
     store.close()
     child = spawn(executable, ['--user-data-dir=' + temp], {

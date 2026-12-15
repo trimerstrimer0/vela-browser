@@ -411,6 +411,7 @@ svg.lucide {
 .omnibox .unsafe {
   color: #dca64e;
 }
+.toolbar .has-update:after,
 .toolbar .progress:after {
   content: '';
   background: var(--accent);

@@ -6,8 +6,6 @@ import {
   Menu,
   nativeImage,
   protocol,
-  powerMonitor,
-  shell as systemShell,
   session,
   type Input,
   type MenuItemConstructorOptions,
@@ -18,12 +16,12 @@ import { join } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { browserProfiles, suggestions } from './native'
-import { Vault } from './vault'
 import { Store } from './store'
 import { Tabs } from './tabs'
 import { Protection } from './protection'
 import { Extras } from './extras'
-import { checkUpdate } from './update'
+import { checkOfficial, checkUpdate } from './update'
+import { UpdateMonitor } from './update-monitor'
 import { isLocalInput, openLocalFile } from './local-files'
 import { resolveInput } from './address'
 import { defaults, engines, type Profile, type State, type SavedWindow, type Settings } from '../shared'
@@ -116,11 +114,11 @@ function setupProtocol() {
 }
 class Space {
   readonly dir: string
-  readonly vault?: Vault
   readonly store: Store
   readonly ses: Session
   readonly protection: Protection
   readonly extras: Extras
+  readonly updates?: UpdateMonitor
   readonly ready: Promise<void>
   readonly members = new Set<Shell>()
   wallpaper?: string
@@ -134,8 +132,8 @@ class Space {
     this.dir = join(root, profile.id)
     this.store = new Store(this.dir, priv)
     if (!priv)
-      this.vault = new Vault(this.dir, profile.id, (id) => {
-        for (const w of this.members) if (w.win.id === id) w.send('vaultLocked')
+      this.updates = new UpdateMonitor(checkOfficial, () => {
+        for (const w of this.members) w.refresh()
       })
     if (priv) {
       const parent = spaces.get(profile.id)
@@ -147,6 +145,7 @@ class Space {
           restore: false,
           wallpaper: 'dusk',
           updateUrl: '',
+          autoCheckUpdates: false,
           endpoint: '',
           model: '',
         })
@@ -209,7 +208,7 @@ class Space {
   }
   async release() {
     this.released = true
-    this.vault?.lock()
+    this.updates?.dispose()
     clearTimeout(this.timer)
     try {
       await this.importing?.catch(() => {})
@@ -277,6 +276,7 @@ class Shell {
     }))
     windows.set(win.webContents.id, this)
     space.members.add(this)
+    space.updates?.automatic(app.isPackaged && space.store.settings().autoCheckUpdates)
     const ui = win.webContents
     ui.setWindowOpenHandler(() => ({ action: 'deny' }))
     ui.on('will-navigate', (e) => e.preventDefault())
@@ -300,7 +300,6 @@ class Shell {
     })
     this.tabs = new Tabs(win, space.ses, {
       changed: () => {
-        if (space.vault?.owns(win.id) && !this.tabs?.showingPasswords()) space.vault.lock(win.id)
         this.refresh()
         space.schedule()
       },
@@ -324,20 +323,13 @@ class Shell {
     win.on('unmaximize', () => this.refresh())
     win.on('enter-full-screen', () => this.refresh())
     win.on('leave-full-screen', () => this.refresh())
-    const lock = () => space.vault?.lock(win.id)
-    win.on('blur', lock)
-    win.on('hide', lock)
-    win.on('minimize', lock)
-    ui.on('did-start-loading', lock)
     ui.on('render-process-gone', () => {
-      lock()
       this.ready = false
       this.tabs.layout(null)
       if (!win.isDestroyed() && this.crash++ < 2) void ui.loadURL(start)
       else dialog.showErrorBox('Vela', 'Не удалось восстановить интерфейс. Перезапустите Vela.')
     })
     win.on('close', () => {
-      lock()
       if (!quitting && space.members.size === 1) space.persist()
       this.ready = false
       clearTimeout(this.timer)
@@ -370,6 +362,7 @@ class Shell {
       extensions: s.extras.list(),
       aiConfigured: s.extras.aiConfigured(),
       version: app.getVersion(),
+      updates: s.updates?.status,
     }
   }
   private lastLibrary?: State['library']
@@ -412,8 +405,8 @@ class Shell {
         'notes',
         'assistant',
         'settings/extra',
+        'settings/updates',
         'settings/profiles',
-        'settings/passwords',
       ].includes(name)
     )
       return this.signal(name)
@@ -600,8 +593,18 @@ class Shell {
               item('Печать', 'Print', 'print', 'Ctrl+P', web),
               item('Полный экран', 'Full screen', 'fullscreen', 'F11'),
               sep,
-              item('Пароли и аккаунты', 'Passwords & accounts', 'settings/passwords', undefined, !s.priv),
               item('Расширения и AI', 'Extensions and AI', 'settings/extra'),
+              ...(s.updates
+                ? [
+                    s.updates.status.phase === 'available'
+                      ? item(
+                          'Доступна Vela ' + s.updates.status.version,
+                          'Vela ' + s.updates.status.version + ' available',
+                          'settings/updates',
+                        )
+                      : item('Обновления Vela', 'Vela updates', 'settings/updates'),
+                  ]
+                : []),
               item('Настройки', 'Settings', 'settings/', 'Ctrl+,'),
               item('Выйти из Vela', 'Quit Vela', 'quit'),
             ]
@@ -657,7 +660,9 @@ class Shell {
       win.isVisible() &&
       win.isFocused() &&
       t.showingSettings(section)
-    if (['install', 'removeExt', 'key', 'update'].includes(name) && !settingsActive('extra'))
+    if (['update', 'checkOfficial', 'downloadOfficial'].includes(name) && !settingsActive('updates'))
+      throw new Error('Откройте раздел «Обновления» в обычном окне.')
+    if (['install', 'removeExt', 'key'].includes(name) && !settingsActive('extra'))
       throw new Error('Откройте дополнительные настройки обычного профиля.')
     switch (name) {
       case 'init':
@@ -847,18 +852,6 @@ class Shell {
         db.removeFolder(string(a, 240))
         lib()
         break
-      case 'googleExternal':
-        if (!s.priv && !s.released) {
-          s.vault?.lock(win.id)
-          await systemShell.openExternal('https://myaccount.google.com/')
-        }
-        break
-      case 'vault': {
-        if (!s.vault || s.priv || s.released) return { error: 'locked' }
-        if (a?.op !== 'lock' && (!t.showingPasswords() || (a?.op !== 'status' && !win.isFocused())))
-          return { error: 'locked' }
-        return s.vault.request(win.id, a)
-      }
       case 'browserProfiles': {
         if (!settingsActive('profiles')) return []
         const found = await browserProfiles()
@@ -1034,6 +1027,8 @@ class Shell {
           Object.assign(patch, { [k]: v })
         }
         db.set(patch)
+        if ('autoCheckUpdates' in patch)
+          s.updates?.automatic(app.isPackaged && db.settings().autoCheckUpdates)
         if ('restore' in patch || 'clearOnExit' in patch) s.persist()
         for (const w of s.members) w.refresh()
         break
@@ -1150,6 +1145,13 @@ class Shell {
         if (answer.response !== 1) return
         return s.extras.ask(page(), a.question, p.endpoint, p.model, url)
       }
+      case 'checkOfficial':
+        return s.updates?.check()
+      case 'downloadOfficial': {
+        const status = s.updates?.status
+        if (status?.phase !== 'available' || !status.version) throw new Error('Проверьте наличие обновлений.')
+        return checkUpdate(win, '', status.version)
+      }
       case 'update':
         if (!s.priv) return checkUpdate(win, string(a, 2048))
         break
@@ -1210,11 +1212,6 @@ else {
     .then(async () => {
       Menu.setApplicationMenu(null)
       setupProtocol()
-      const lockAll = () => {
-        for (const s of spaces.values()) s.vault?.lock()
-      }
-      powerMonitor.on('lock-screen', lockAll)
-      powerMonitor.on('suspend', lockAll)
       loadProfiles()
       ipcMain.handle('vela:request', async (e, name, a) => {
         const shell = windows.get(e.sender.id)
@@ -1228,7 +1225,6 @@ else {
         try {
           return await shell.run(name, a)
         } catch (err) {
-          if (name === 'vault') return { error: 'locked' }
           if (name === 'importBrowser' || name === 'browserProfiles') return { error: describe(err) }
           shell.send('error', describe(err))
           return undefined

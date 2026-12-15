@@ -1,4 +1,5 @@
-import { app, dialog, type BrowserWindow } from 'electron'
+import { app, dialog, shell, type BrowserWindow } from 'electron'
+import type { UpdateStatus } from '../shared'
 import { createHash, randomUUID, verify } from 'node:crypto'
 import { open, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
@@ -34,15 +35,38 @@ function versionNumber(value: string) {
   return major * 1_000_000_000_000n + minor * 1_000_000n + patch
 }
 
-async function* download(url: URL, max: number, signal: AbortSignal) {
-  const response = await fetch(url, {
-    signal,
-    redirect: 'error',
-    credentials: 'omit',
-    cache: 'no-store',
-  }).catch(() => {
-    throw new Error('Сервер обновлений недоступен. Проверьте прямой HTTPS-адрес и соединение.')
-  })
+const repo = 'trimerstrimer0/vela-browser'
+const releases = 'https://github.com/' + repo + '/releases/'
+const latest = 'https://api.github.com/repos/' + repo + '/releases/latest'
+
+// A release asset can redirect once to GitHub's signed CDN URL. The caller
+// constructs the first URL from a validated version, never from the renderer.
+async function* download(url: URL, max: number, signal: AbortSignal, asset = false) {
+  const request = (target: URL, followAsset: boolean) =>
+    fetch(target, {
+      signal,
+      redirect: followAsset ? 'manual' : 'error',
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      headers: { 'User-Agent': 'Vela-Update-Check' },
+    }).catch(() => {
+      throw new Error('Сервер обновлений недоступен. Проверьте соединение.')
+    })
+  let response = await request(url, asset)
+  if (asset && [301, 302, 303, 307, 308].includes(response.status)) {
+    await response.body?.cancel()
+    const location = response.headers.get('location') || ''
+    const target = new URL(location)
+    if (
+      target.origin !== 'https://release-assets.githubusercontent.com' ||
+      target.username ||
+      target.password ||
+      target.hash
+    )
+      throw new Error('Неизвестный адрес загрузки GitHub.')
+    response = await request(target, false)
+  }
   if (!response.body || response.status !== 200) {
     await response.body?.cancel()
     throw new Error('Сервер обновлений вернул HTTP ' + response.status + '.')
@@ -62,9 +86,9 @@ async function* download(url: URL, max: number, signal: AbortSignal) {
   }
 }
 
-async function getRelease(manifest: URL, signal: AbortSignal): Promise<Release> {
+async function getRelease(manifest: URL, signal: AbortSignal, asset = false): Promise<Release> {
   const chunks: Uint8Array[] = []
-  for await (const chunk of download(manifest, 16_384, signal)) chunks.push(chunk)
+  for await (const chunk of download(manifest, 16_384, signal, asset)) chunks.push(chunk)
   try {
     const { payload, signature } = JSON.parse(Buffer.concat(chunks).toString('utf8'))
     if (typeof payload !== 'string' || typeof signature !== 'string') throw new Error()
@@ -89,7 +113,55 @@ async function getRelease(manifest: URL, signal: AbortSignal): Promise<Release> 
   }
 }
 
-async function saveVerified(win: BrowserWindow, release: Release, path: string, signal: AbortSignal) {
+type Result =
+  | { phase: 'current' }
+  | { phase: 'unsigned'; version: string }
+  | { phase: 'available'; version: string; release: Release }
+
+async function officialRelease(signal: AbortSignal): Promise<Result> {
+  const chunks: Uint8Array[] = []
+  for await (const bytes of download(new URL(latest), 256 * 1024, signal)) chunks.push(bytes)
+  const meta = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  if (
+    meta?.draft !== false ||
+    meta.prerelease !== false ||
+    typeof meta.tag_name !== 'string' ||
+    !meta.tag_name.startsWith('v') ||
+    meta.html_url !== releases + 'tag/' + meta.tag_name ||
+    !Array.isArray(meta.assets)
+  )
+    throw new Error('Не удалось подтвердить выпуск GitHub.')
+  const version = meta.tag_name.slice(1)
+  if (versionNumber(version) <= versionNumber(app.getVersion()) || version === '1.3.0')
+    return { phase: 'current' }
+  const base = releases + 'download/v' + version + '/'
+  const exe = 'Vela-Setup-' + version + '-x64.exe'
+  const manifest = 'vela-update.json'
+  const listed = (name: string) =>
+    meta.assets.some(
+      (file: any) =>
+        file?.name === name && file.state === 'uploaded' && file.browser_download_url === base + name,
+    )
+  if (!listed(manifest) || !listed(exe)) return { phase: 'unsigned', version }
+  const release = await getRelease(new URL(base + manifest), signal, true)
+  if (release.version !== version || release.url !== base + exe)
+    throw new Error('Манифест не соответствует выпуску GitHub.')
+  return { phase: 'available', version, release }
+}
+
+// Retain only a validated version and status in UI state, never asset URLs or keys.
+export async function checkOfficial(signal: AbortSignal): Promise<UpdateStatus> {
+  const result = await officialRelease(signal)
+  return result.phase === 'current' ? { phase: 'current' } : { phase: result.phase, version: result.version }
+}
+
+async function saveVerified(
+  win: BrowserWindow,
+  release: Release,
+  path: string,
+  signal: AbortSignal,
+  asset: boolean,
+) {
   const url = secureURL(release.url)
   const tmp = join(dirname(path), '.vela-' + randomUUID() + '.part')
   const sha = createHash('sha256')
@@ -97,7 +169,7 @@ async function saveVerified(win: BrowserWindow, release: Release, path: string, 
   let count = 0
   try {
     try {
-      for await (const bytes of download(url, release.size, signal)) {
+      for await (const bytes of download(url, release.size, signal, asset)) {
         await file.writeFile(bytes)
         sha.update(bytes)
         count += bytes.byteLength
@@ -122,21 +194,31 @@ async function saveVerified(win: BrowserWindow, release: Release, path: string, 
   }
 }
 
-/** Called explicitly from Settings. The signed installer is never run by Vela. */
-export async function checkUpdate(win: BrowserWindow, url: string): Promise<string> {
+/** Vela only saves a verified file after confirmation. Windows handles launch. */
+export async function checkUpdate(
+  win: BrowserWindow,
+  url: string,
+  expectedVersion?: string,
+): Promise<string> {
   if (active.has(win)) throw new Error('Проверка уже выполняется.')
-  const manifest = secureURL(url)
+  const manifest = expectedVersion ? undefined : secureURL(url)
   active.add(win)
   const cancellation = new AbortController()
   const abort = () => cancellation.abort()
   win.once('closed', abort)
   try {
-    const release = await getRelease(
-      manifest,
-      AbortSignal.any([cancellation.signal, AbortSignal.timeout(20000)]),
-    )
+    const deadline = AbortSignal.any([cancellation.signal, AbortSignal.timeout(20000)])
+    let release: Release
+    if (manifest) release = await getRelease(manifest, deadline)
+    else {
+      const fresh = await officialRelease(deadline)
+      if (fresh.phase !== 'available' || fresh.version !== expectedVersion)
+        throw new Error('Выпуск изменился. Проверьте обновления ещё раз.')
+      release = fresh.release
+    }
+    cancellation.signal.throwIfAborted()
     const installed = app.getVersion()
-    if (versionNumber(release.version) <= versionNumber(installed))
+    if (release.version === '1.3.0' || versionNumber(release.version) <= versionNumber(installed))
       return 'Новых версий в этом источнике нет.'
     const confirm = await dialog.showMessageBox(win, {
       title: 'Обновление Vela',
@@ -155,16 +237,19 @@ export async function checkUpdate(win: BrowserWindow, url: string): Promise<stri
       cancelId: 0,
       noLink: true,
     })
+    cancellation.signal.throwIfAborted()
     if (confirm.response !== 1) return 'Загрузка отменена.'
     const choice = await dialog.showSaveDialog(win, {
       title: 'Сохранить обновление Vela',
-      defaultPath: join(app.getPath('downloads'), 'Vela-Setup-' + release.version + '.exe'),
+      defaultPath: join(app.getPath('downloads'), 'Vela-Setup-' + release.version + '-x64.exe'),
       filters: [{ name: 'Установщик Windows', extensions: ['exe'] }],
     })
     if (choice.canceled || !choice.filePath) return 'Загрузка отменена.'
     if (!/^[^:]+\.exe$/i.test(basename(choice.filePath))) throw new Error('Выберите имя с расширением .exe.')
     const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(900000)])
-    await saveVerified(win, release, choice.filePath, signal)
+    signal.throwIfAborted()
+    await saveVerified(win, release, choice.filePath, signal, !manifest)
+    if (!win.isDestroyed()) shell.showItemInFolder(choice.filePath)
     return 'Vela ' + release.version + ' загружена и проверена. Запустите сохранённый установщик вручную.'
   } finally {
     active.delete(win)

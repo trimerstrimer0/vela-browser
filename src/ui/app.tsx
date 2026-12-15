@@ -545,9 +545,11 @@ function Browser({ raw }: { raw: State }) {
     )
   if (l.closed.length) commands.push(['reopen', t('Восстановить вкладку', 'Reopen tab'), 'Ctrl Shift T'])
   if (p.aiEnabled) commands.push(['assistant', t('AI-помощник', 'AI assistant')])
-  if (!s.privateMode) commands.push(['settings/passwords', t('Пароли и аккаунты', 'Passwords & accounts')])
   if (!s.privateMode)
-    commands.push(['settings/profiles', t('Импорт из другого браузера', 'Import from another browser')])
+    commands.push(
+      ['settings/profiles', t('Импорт из другого браузера', 'Import from another browser')],
+      ['settings/updates', t('Обновления Vela', 'Vela updates')],
+    )
   if (palette === 'tabs') commands.length = 0
   if (palette)
     s.tabs.forEach((b) =>
@@ -714,7 +716,16 @@ function Browser({ raw }: { raw: State }) {
           extra="avatar"
           click={() => act(s.privateMode ? 'settings/privacy' : 'settings/profiles')}
         />
-        <Button title={t('Меню Vela', 'Vela menu')} icon={Menu} click={() => call('menu')} />
+        <Button
+          title={
+            s.updates?.phase === 'available'
+              ? t('Меню Vela · Доступна версия ', 'Vela menu · Update available ') + s.updates.version
+              : t('Меню Vela', 'Vela menu')
+          }
+          extra={s.updates?.phase === 'available' ? 'has-update' : ''}
+          icon={Menu}
+          click={() => call('menu')}
+        />
       </div>
       {/* Native site views sit above the React shell. Reserve the menu's height while typing. */}
       {web && !fullPage && suggest.height > 0 && (

@@ -6,13 +6,13 @@ import {
   PanelsTopLeft,
   EyeOff,
   ShieldCheck,
-  KeyRound,
   ArrowDownToLine,
   Keyboard,
   Languages,
   Users,
   HardDrive,
   Boxes,
+  RefreshCw,
   X,
   Check,
   Plus,
@@ -28,7 +28,7 @@ import {
 } from 'lucide-react'
 import { engines, type State, type Settings } from '../shared'
 import './settings.css'
-import { Vault, Accounts } from './Vault'
+import SiteIcon from './SiteIcon'
 import { ImportPanel } from './ImportPanel'
 
 type Props = {
@@ -45,13 +45,13 @@ const navigation: [string, LucideIcon, string, string][] = [
   ['tabs', PanelsTopLeft, 'Вкладки', 'Tabs'],
   ['privacy', EyeOff, 'Приватность', 'Privacy'],
   ['security', ShieldCheck, 'Безопасность', 'Security'],
-  ['passwords', KeyRound, 'Пароли и аккаунты', 'Passwords & accounts'],
   ['downloads', ArrowDownToLine, 'Загрузки', 'Downloads'],
   ['keys', Keyboard, 'Горячие клавиши', 'Keyboard shortcuts'],
   ['language', Languages, 'Язык', 'Language'],
   ['profiles', Users, 'Профили', 'Profiles'],
   ['storage', HardDrive, 'Хранение данных', 'Data storage'],
   ['extra', Boxes, 'Дополнительно', 'Advanced'],
+  ['updates', RefreshCw, 'Обновления', 'Updates'],
 ]
 const topics: Record<string, [string, string]> = {
   appearance: [
@@ -75,7 +75,6 @@ const topics: Record<string, [string, string]> = {
     'HTTPS, разрешения, камера, микрофон и уведомления',
     'HTTPS, permissions, camera, microphone and notifications',
   ],
-  passwords: ['Хранилище Windows, логины и аккаунт Google', 'Windows vault, logins and Google account'],
   downloads: ['Папка, путь и сохранение файлов', 'Folder, path and saving files'],
   keys: ['Команды и сочетания клавиш', 'Commands and key bindings'],
   language: ['Язык интерфейса и перевод страниц', 'Interface language and translation'],
@@ -87,7 +86,8 @@ const topics: Record<string, [string, string]> = {
     'Удаление истории, данных сайтов, cookies и кэша',
     'Delete history, site data, cookies and cache',
   ],
-  extra: ['Расширения, AI-помощник, API и обновления', 'Extensions, AI assistant, API and updates'],
+  extra: ['Расширения, AI-помощник и API', 'Extensions, AI assistant and API'],
+  updates: ['Версия Vela, проверка и загрузка обновлений с GitHub', 'Vela version and GitHub release checks'],
 }
 const memoryPresets = [
   { ru: 'Экономия', en: 'Saver', sleepMinutes: 5, maxLiveTabs: 3 },
@@ -815,14 +815,6 @@ export function Preferences({ state, section, go, call, t }: Props) {
             </Group>
           </>
         )
-      case 'passwords':
-        return state.privateMode ? (
-          <Group>
-            <Row title={privateText} />
-          </Group>
-        ) : (
-          <Vault t={t} call={call} profile={state.profile.name} />
-        )
       case 'downloads':
         return (
           <Group>
@@ -902,7 +894,26 @@ export function Preferences({ state, section, go, call, t }: Props) {
         ) : (
           <>
             <ImportPanel t={t} call={call} profile={state.profile.name} />
-            <Accounts t={t} call={call} />
+            <Group title={t('Вход на сайты', 'Sign in on the web')}>
+              <div className="vp-row">
+                <div className="vp-actions vp-accounts">
+                  {[
+                    [
+                      t('Аккаунт Google', 'Google Account'),
+                      'https://myaccount.google.com/',
+                      'https://google.com/',
+                    ],
+                    [t('Яндекс ID', 'Yandex ID'), 'https://id.yandex.ru/', 'https://ya.ru/'],
+                  ].map(([label, url, icon]) => (
+                    <button className="vp-btn" key={url} title={url} onClick={() => call('open', url)}>
+                      <SiteIcon url={icon} size={17} />
+                      {label}
+                      <ArrowUpRight size={15} />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </Group>
             <Group title={t('Профили на этом компьютере', 'Profiles on this computer')}>
               {state.profiles.map(({ name, id }) => (
                 <Row
@@ -1151,53 +1162,143 @@ export function Preferences({ state, section, go, call, t }: Props) {
                 </div>
               )}
             </Group>
-            <Group title={t('Обновления Vela', 'Vela updates')}>
-              <div className="vp-form">
-                <p>
-                  {t('Установлена версия ', 'Installed version ')}
-                  {state.version}.{' '}
-                  {t(
-                    'Для проверки укажите прямой адрес подписанного манифеста. Скачанный установщик нужно запустить вручную.',
-                    'Enter a direct URL to a signed manifest. Run the downloaded installer manually.',
-                  )}
-                </p>
-                <label>
-                  {t('Адрес манифеста', 'Manifest URL')}
-                  <input
-                    type="url"
-                    autoComplete="off"
-                    value={feed}
-                    maxLength={2048}
-                    spellCheck={false}
-                    onChange={(e) => {
-                      setFeed(e.target.value)
-                      setFeedback('')
-                    }}
-                    placeholder="https://example.org/latest.json"
-                  />
-                </label>
-                <div className="vp-actions">
-                  <button
-                    className="vp-btn"
-                    disabled={busy || feed.trim() === p.updateUrl}
-                    onClick={() => saveFeed(false)}
-                  >
-                    {saveText}
-                  </button>
-                  <button
-                    className="vp-primary"
-                    disabled={busy || !feed.trim()}
-                    onClick={() => saveFeed(true)}
-                  >
-                    {busy && <LoaderCircle className="vp-spin" size={15} />}
-                    {busy ? t('Проверка…', 'Checking…') : t('Проверить обновления', 'Check for updates')}
-                  </button>
-                </div>
-              </div>
-            </Group>
-            {feedback && showResult(feedback)}
           </>
         )
+      case 'updates': {
+        const info = state.updates
+        if (state.privateMode || !info)
+          return (
+            <Group>
+              <Row title={privateText} />
+            </Group>
+          )
+        const checking = info.phase === 'checking'
+        const message = {
+          idle: t('Проверок в этом сеансе ещё не было.', 'No checks yet in this session.'),
+          checking: t('Проверяем выпуски на GitHub…', 'Checking GitHub releases…'),
+          current: t('Новых стабильных версий нет.', 'No newer stable version is available.'),
+          error: t(
+            'Не удалось проверить выпуск. Проверьте сеть и повторите попытку.',
+            'Could not verify the release. Check your connection and try again.',
+          ),
+          unsigned: t(
+            'Выпуск ' + info.version + ' неполный или без манифеста. Загрузка недоступна.',
+            'Release ' + info.version + ' is incomplete or lacks a manifest. Download unavailable.',
+          ),
+          available: t(
+            'Доступна Vela ' + info.version + '. Подпись манифеста проверена.',
+            'Vela ' + info.version + ' is available. Manifest signature verified.',
+          ),
+        }[info.phase]
+        const run = async (action: 'checkOfficial' | 'downloadOfficial') => {
+          setFeedback('')
+          setBusy(true)
+          try {
+            const result = await call(action)
+            if (typeof result === 'string') setFeedback(result)
+          } finally {
+            setBusy(false)
+          }
+        }
+        return (
+          <>
+            <Group title={t('Стабильный канал · GitHub', 'Stable channel · GitHub')}>
+              <Row
+                title={'Vela ' + state.version}
+                hint={
+                  <span role="status">
+                    {message}
+                    {info.checkedAt && (
+                      <>
+                        <br />
+                        {t('Последняя проверка — ', 'Last checked on ')}
+                        {new Date(info.checkedAt).toLocaleString(p.language === 'en' ? 'en-US' : 'ru-RU', {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                        })}
+                      </>
+                    )}
+                  </span>
+                }
+              >
+                <button className="vp-btn" disabled={busy || checking} onClick={() => run('checkOfficial')}>
+                  {checking ? <LoaderCircle className="vp-spin" size={15} /> : <RefreshCw size={15} />}
+                  {t('Проверить сейчас', 'Check now')}
+                </button>
+              </Row>
+              {info.phase === 'available' && (
+                <Row
+                  title={t('Обновление Windows x64', 'Windows x64 update')}
+                  hint={t(
+                    'После проверки файла закройте Vela и запустите установщик из Проводника.',
+                    'After verification, close Vela and run the installer from File Explorer.',
+                  )}
+                >
+                  <button className="vp-primary" disabled={busy} onClick={() => run('downloadOfficial')}>
+                    <ArrowDownToLine size={15} />
+                    {t('Скачать ', 'Download ')}
+                    {info.version}
+                  </button>
+                </Row>
+              )}
+              {flag(
+                'autoCheckUpdates',
+                t('Проверять автоматически', 'Check automatically'),
+                t(
+                  'При запуске и каждые 6 часов, пока открыто обычное окно профиля. Загрузка только с вашего согласия.',
+                  'At startup and every 6 hours while this profile has a regular window open. Downloads require approval.',
+                ),
+              )}
+            </Group>
+            {feedback && showResult(feedback)}
+            <details className="vp-update-source">
+              <summary>{t('Свой сервер обновлений', 'Custom update server')}</summary>
+              <Group>
+                <div className="vp-form">
+                  <p>
+                    {t(
+                      'Только для ручной проверки. Нужен прямой HTTPS-адрес подписанного манифеста.',
+                      'Manual checks only. Enter the direct HTTPS URL of a signed manifest.',
+                    )}
+                  </p>
+                  <label>
+                    {t('Адрес манифеста', 'Manifest URL')}
+                    <input
+                      type="url"
+                      autoComplete="off"
+                      value={feed}
+                      maxLength={2048}
+                      spellCheck={false}
+                      onChange={(e) => {
+                        setFeed(e.target.value)
+                        setFeedback('')
+                      }}
+                      placeholder="https://example.org/latest.json"
+                    />
+                  </label>
+                  <div className="vp-actions">
+                    <button
+                      className="vp-btn"
+                      disabled={busy || feed.trim() === p.updateUrl}
+                      onClick={() => saveFeed(false)}
+                    >
+                      {saveText}
+                    </button>
+                    <button
+                      className="vp-primary"
+                      disabled={busy || !feed.trim()}
+                      onClick={() => saveFeed(true)}
+                    >
+                      {busy && <LoaderCircle className="vp-spin" size={15} />}
+                      {busy ? t('Проверка…', 'Checking…') : t('Проверить обновления', 'Check for updates')}
+                    </button>
+                  </div>
+                </div>
+              </Group>
+            </details>
+          </>
+        )
+      }
     }
   }
   return (
