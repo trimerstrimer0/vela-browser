@@ -23,6 +23,8 @@ function createFixtures(local, origin) {
     const bar = { type: 'folder', name: 'Панель', children: [group] }
     fs.writeFileSync(path.join(folder, 'Bookmarks'), JSON.stringify({ roots: { bookmark_bar: bar } }))
   }
+  // The Chrome fixture only blocks third-party cookies in private windows.
+  fs.writeFileSync(path.join(chrome, 'Preferences'), JSON.stringify({ profile: { cookie_controls_mode: 2 } }))
   // Yandex deliberately has bookmarks only. All links used for navigation are local.
   const db = new DatabaseSync(path.join(chrome, 'History'))
   try {
@@ -264,12 +266,46 @@ if (!process.versions.electron) {
     assert.equal(s.tabs.length, 1)
     assert.ok(!s.tabs[0].internal)
   }
-  async function importProfiles(w) {
+  async function importProfiles(w, external) {
     const sources = 'select.vp-import-source'
     const bookmarks = '.vp-import input[name="bookmarks"]'
     const history = '.vp-import input[name="history"]'
-    const run = async (result) => {
+    const manager = '.vp-import-dialog input[name="passwordManager"]'
+    const preference = '.vp-import-dialog input[name="cookiePreference"]'
+    const review = async () => {
+      const source = await evaluate(
+        w,
+        'document.querySelector(".vp-import-source").selectedOptions[0].textContent',
+      )
+      const types = await evaluate(
+        w,
+        'Array.from(document.querySelectorAll(".vp-import-types input:checked"), el => el.parentElement.textContent.trim())',
+      )
       await click(w, '.vp-import-run')
+      await rendered(w, '.vp-import-dialog[open] .vp-import-cancel:focus')
+      await rendered(w, '.vp-import-confirm:enabled')
+      await rendered(w, manager + ':not(:checked)')
+      await rendered(w, preference + ':not(:checked)')
+      assert.deepEqual(
+        await evaluate(
+          w,
+          'Array.from(document.querySelectorAll(".vp-import-profiles dd"), el => el.textContent.trim())',
+        ),
+        [source, 'Vela · ' + (await state(w)).profile.name],
+      )
+      assert.deepEqual(
+        await evaluate(
+          w,
+          'Array.from(document.querySelectorAll(".vp-import-categories li"), el => el.textContent.trim())',
+        ),
+        types,
+      )
+    }
+    const run = async (result, options = []) => {
+      await review()
+      for (const selector of options) await click(w, selector)
+      await click(w, '.vp-import-confirm')
+      await absent(w, '.vp-import-dialog')
       await until(
         () =>
           evaluate(
@@ -293,18 +329,32 @@ if (!process.versions.electron) {
     await rendered(w, history + ':checked:enabled')
     await evaluate(w, 'document.querySelector(".vp-import").scrollIntoView({block:"nearest"})')
     await preview(w, 'import')
+    const before = await state(w)
+    await review()
+    await click(w, manager)
+    await click(w, preference)
+    await click(w, '.vp-import-cancel')
+    await absent(w, '.vp-import-dialog')
+    await rendered(w, '.vp-import-run:focus')
+    assert.deepEqual((await state(w)).library, before.library)
+    assert.equal((await state(w)).settings.blockCookies, before.settings.blockCookies)
+    assert.deepEqual(external, [])
     await click(w, history)
     await click(w, bookmarks)
     await rendered(w, '.vp-import-run:disabled')
     await click(w, bookmarks)
     await run('Добавлено закладок — 1, посещений — 0')
     const library = (await state(w)).library
+    assert.equal((await state(w)).settings.blockCookies, true, 'No opt-in keeps the default')
+    assert.deepEqual(external, [])
     assert.equal(library.history.length, 0)
     assert.ok(library.folders.includes('Панель / Проекты'))
     assert.ok(library.bookmarks.some((b) => b.url === origin + '/layout' && b.folder === 'Панель / Проекты'))
     await click(w, history)
     await click(w, bookmarks)
-    await run('Добавлено закладок — 0, посещений — 5')
+    await run('Добавлено закладок — 0, посещений — 5', [manager, preference])
+    assert.equal((await state(w)).settings.blockCookies, false)
+    assert.deepEqual(external, ['https://passwords.google.com/'])
     await click(w, bookmarks)
     await run('Новых записей нет')
     const rows = await request(w, 'history', 'Студия')
@@ -318,10 +368,26 @@ if (!process.versions.electron) {
     await choose(w, sources, 'yandex:2')
     await rendered(w, history + ':disabled:not(:checked)')
     await rendered(w, bookmarks + ':enabled:checked')
-    await run('Добавлено закладок — 1, посещений — 0')
+    await run('Добавлено закладок — 1, посещений — 0', [preference])
+    assert.equal(
+      (await state(w)).settings.blockCookies,
+      true,
+      'Explicit blocking without a source preference',
+    )
     const after = (await state(w)).library
     assert.equal(after.history.length, 5)
     assert.ok(after.bookmarks.some((b) => b.url === origin + '/palette' && b.title === 'Палитра'))
+    const yandexHistory = path.join(
+      process.env.LOCALAPPDATA,
+      'Yandex/YandexBrowser/User Data/Profile 2/History',
+    )
+    fs.writeFileSync(yandexHistory, 'incompatible fixture')
+    await click(w, '.vp-import-scan')
+    await rendered(w, history + ':checked:enabled')
+    await run('История не импортирована')
+    await rendered(w, '.vp-import-result[data-warning="true"]')
+    assert.equal((await state(w)).library.history.length, 5)
+    assert.deepEqual(external, ['https://passwords.google.com/'])
     console.log(
       'Chrome and Yandex fixture import, folder paths, type selection, visit times and duplicates passed.',
     )
@@ -396,7 +462,7 @@ if (!process.versions.electron) {
     console.log('Home and omnibox suggestions, mouse navigation, Escape, arrow keys and Enter passed.')
     return active
   }
-  async function checkAccountLinks(w, id) {
+  async function checkAccountLinks(w, id, external) {
     await settingsTab(w, 'profiles', id)
     await absent(w, '.vp-settings nav button[title="Пароли и аккаунты"]')
     const ses = require('electron').session.fromPartition('persist:vela-default')
@@ -405,18 +471,34 @@ if (!process.versions.electron) {
       () => new Response('<title>Account fixture</title>', { headers: { 'Content-Type': 'text/html' } }),
     )
     try {
-      for (const [n, url] of ['https://myaccount.google.com/', 'https://id.yandex.ru/'].entries()) {
-        await rendered(w, '.vp-accounts button')
-        await click(w, '.vp-accounts button', n)
-        await visiblePage(w, url)
-        await request(w, 'close')
-        await request(w, 'select', id)
-        await settingsTab(w, 'profiles', id)
-      }
+      const google = 'https://myaccount.google.com/'
+      await rendered(w, '.vp-accounts button')
+      await click(w, '.vp-accounts button', 0)
+      await until(() => external.length === 1, 'Google account opened externally')
+      assert.deepEqual(external, [google])
+      await settingsTab(w, 'profiles', id)
+      await click(w, '.vp-accounts button', 1)
+      await visiblePage(w, 'https://id.yandex.ru/')
+      await absent(w, '.google-login')
+      await request(w, 'close')
+      await request(w, 'select', id)
+      await settingsTab(w, 'profiles', id)
+      const login = 'https://accounts.google.com/signin?fixture=local'
+      await request(w, 'open', login)
+      await visiblePage(w, login)
+      await rendered(w, '.google-login button')
+      await click(w, '.google-login button')
+      await until(() => external.length === 2, 'Google sign-in hint opened externally')
+      assert.deepEqual(external, [google, google], 'Only the fixed account URL leaves Vela')
+      await click(w, '.google-login button[title="Скрыть подсказку"]')
+      await absent(w, '.google-login')
+      await request(w, 'close')
+      await request(w, 'select', id)
+      await settingsTab(w, 'profiles', id)
     } finally {
       ses.protocol.unhandle('https')
     }
-    console.log('Profile account links opened in tabs using isolated local responses.')
+    console.log('Fixed external Google links and in-app Yandex tab passed with local fixtures.')
   }
   async function features(w) {
     const { width, height } = screen.getDisplayMatching(w.getBounds()).workAreaSize
@@ -445,49 +527,43 @@ if (!process.versions.electron) {
     )
     assert.deepEqual(await request(w, 'browserProfiles'), [])
     const args = { profile: 'chrome:default', bookmarks: true, history: true }
-    assert.match((await request(w, 'importBrowser', args)).error, /Профили/)
+    assert.match((await request(w, 'prepareImport', args)).error, /Профили/)
     await click(w, '.rail button[title="Настройки"]')
     const id = await settingsTab(w, 'appearance')
     await click(w, '.vp-settings nav button[title="Профили"]')
     await settingsTab(w, 'profiles', id)
-    const { dialog } = require('electron')
-    const original = dialog.showMessageBox
-    let prompts = 0
-    dialog.showMessageBox = async (parent, options) => {
-      assert.equal(parent, w)
-      assert.equal(options.defaultId, 0)
-      assert.equal(options.cancelId, 0)
-      assert.match(options.detail, /Google Chrome|Яндекс Браузер/)
-      assert.match(options.detail, /Закладки|История посещений/)
-      return { response: prompts++ === 0 ? 0 : 1 }
+    const { shell } = require('electron')
+    const original = shell.openExternal
+    const external = []
+    const stub = async (url) => {
+      external.push(url)
     }
+    shell.openExternal = stub
     try {
-      const before = (await state(w)).library.bookmarks.length
-      assert.match((await request(w, 'importBrowser', args)).error, /отмен/)
-      assert.equal((await state(w)).library.bookmarks.length, before)
-      assert.equal((await state(w)).library.history.length, 0)
-      await importProfiles(w)
-      const yandexHistory = path.join(
-        process.env.LOCALAPPDATA,
-        'Yandex/YandexBrowser/User Data/Profile 2/History',
-      )
-      fs.writeFileSync(yandexHistory, 'incompatible fixture')
-      await click(w, '.vp-import-scan')
-      await rendered(w, '.vp-import input[name="history"]:checked:enabled')
-      await click(w, '.vp-import-run')
-      await until(
-        () =>
-          evaluate(
-            w,
-            'document.querySelector(".vp-import-result")?.textContent.includes("История не импортирована")',
-          ),
-        'partial import warning with no new bookmarks',
-      )
-      assert.equal(prompts, 6)
+      assert.equal(shell.openExternal, stub, 'Refusing to launch an external browser in the test')
+      const before = (await state(w)).library
+      const review = await request(w, 'prepareImport', args)
+      assert.ok(typeof review.ticket === 'string' && review.ticket.length > 0)
+      assert.equal(review.browser, 'Google Chrome')
+      assert.equal(review.destination, start.profile.name)
+      assert.equal(review.bookmarks, true)
+      assert.equal(review.history, true)
+      assert.equal(review.blockThirdParty, false)
+      await request(w, 'cancelImport', { ticket: review.ticket })
+      const stale = await request(w, 'importBrowser', {
+        ticket: review.ticket,
+        passwordManager: true,
+        cookiePreference: true,
+      })
+      assert.ok(stale.error, 'A cancelled review cannot be confirmed')
+      assert.deepEqual((await state(w)).library, before)
+      assert.deepEqual(external, [])
+      await importProfiles(w, external)
+      external.length = 0
+      await checkAccountLinks(w, id, external)
     } finally {
-      dialog.showMessageBox = original
+      shell.openExternal = original
     }
-    await checkAccountLinks(w, id)
     // Return to another tab, then open settings again through the home shortcut.
     await click(w, '.tab', 0)
     await rendered(w, '.home-page')
@@ -536,12 +612,60 @@ if (!process.versions.electron) {
     )
     await desktopControls(w)
   }
+  async function searchTabs(w, query) {
+    key(w, 'A', ['control', 'shift'])
+    await input(w, '.palette input', query)
+    await rendered(w, '.palette .picked')
+    key(w, 'Enter')
+    await absent(w, '.palette')
+  }
+  async function checkSearchCopy(w, before, source) {
+    const after = await until(
+      async () => {
+        const s = await state(w)
+        return s.tabs.length > before.tabs.length && s
+      },
+      'a new tab for ' + (source.url || source.section),
+    )
+    assert.equal(after.tabs.length, before.tabs.length + 1)
+    assert.ok(!before.tabs.some((tab) => tab.id === after.active), 'The copy has a fresh active id')
+    const destination = ({ url, internal, section }) => ({ url, internal, section })
+    for (const id of [source.id, after.active]) {
+      const tab = after.tabs.find((item) => item.id === id)
+      assert.ok(tab, 'Both the original and the copy must exist')
+      assert.deepEqual(destination(tab), destination(source))
+    }
+    if (source.url) await visiblePage(w, source.url)
+    await until(
+      () => evaluate(w, 'document.querySelectorAll(".tab").length === ' + after.tabs.length),
+      'rendered search copy',
+    )
+    await request(w, 'close', after.active)
+    const remaining = await state(w)
+    assert.deepEqual(
+      remaining.tabs.map((tab) => tab.id),
+      before.tabs.map((tab) => tab.id),
+    )
+    await until(
+      () => evaluate(w, 'document.querySelectorAll(".tab").length === ' + before.tabs.length),
+      'closed search copy',
+    )
+  }
   async function desktopControls(w) {
     const { dialog } = require('electron')
-    key(w, 'A', ['control', 'shift'])
-    await input(w, '.palette input', '/journal')
-    key(w, 'Enter')
-    const v = await visiblePage(w, origin + '/journal')
+    const beforeSearch = await state(w)
+    const journal = beforeSearch.tabs.find((tab) => tab.url === origin + '/journal')
+    assert.ok(journal && journal.id !== beforeSearch.active)
+    await searchTabs(w, '/journal')
+    await checkSearchCopy(w, beforeSearch, journal)
+    await request(w, 'select', journal.id)
+    const v = await visiblePage(w, journal.url)
+    const beforeRepeat = await state(w)
+    await input(w, '.omnibox input', journal.url)
+    await evaluate(w, 'document.querySelector(".omnibox input").form.requestSubmit()')
+    await checkSearchCopy(w, beforeRepeat, journal)
+    await request(w, 'select', journal.id)
+    assert.equal(await visiblePage(w, journal.url), v)
     w.focus()
     v.webContents.focus()
     for (const type of ['keyDown', 'keyUp'])
@@ -598,14 +722,33 @@ if (!process.versions.electron) {
     await until(() => viewer.isDestroyed(), 'local viewer closed')
     key(w, 'Delete', ['control', 'shift'])
     await rendered(w, '.vp-settings')
+    const beforeSettingsSearch = await state(w)
     key(w, 'F', ['control'])
     await rendered(w, '.vp-search input:focus')
     await input(w, '.vp-search input', 'RAM')
     await rendered(w, '.vp-result')
     await click(w, '.vp-result')
     await rendered(w, '.vp-presets button')
+    const tabsSection = await state(w)
+    assert.equal(tabsSection.active, beforeSettingsSearch.active, 'First visit stays in the settings tab')
+    assert.equal(tabsSection.tabs.length, beforeSettingsSearch.tabs.length)
+    const source = tabsSection.tabs.find((tab) => tab.id === tabsSection.active)
+    assert.equal(source.internal, 'settings')
+    assert.equal(source.section, 'tabs')
+    await searchTabs(w, 'vela://settings/tabs')
+    await checkSearchCopy(w, tabsSection, source)
+    assert.equal((await state(w)).active, source.id)
+    await input(w, '.vp-search input', 'RAM')
+    await rendered(w, '.vp-result')
+    key(w, 'Enter')
+    await checkSearchCopy(w, tabsSection, source)
+    assert.equal((await state(w)).active, source.id)
+    await rendered(w, '.vp-presets button')
+    assert.equal((await state(w)).settings.maxLiveTabs, 3, 'new profiles use Saver')
+    await click(w, '.vp-presets button', 1)
+    await until(async () => (await state(w)).settings.maxLiveTabs === 5, 'Balanced RAM preset')
     await click(w, '.vp-presets button')
-    await until(async () => (await state(w)).settings.maxLiveTabs === 3, 'RAM preset')
+    await until(async () => (await state(w)).settings.maxLiveTabs === 3, 'Saver RAM preset')
     await click(w, '.vp-settings nav button[title="Внешний вид"]')
     await rendered(w, '[aria-label="Меньше анимаций"]')
     await click(w, '[aria-label="Меньше анимаций"]')

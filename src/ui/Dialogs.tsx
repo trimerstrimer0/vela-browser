@@ -1,7 +1,7 @@
 import { useState, useRef, useLayoutEffect, type ReactNode } from 'react'
 import { X, Star, Search, CornerDownLeft, Trash2 } from 'lucide-react'
 import SiteIcon from './SiteIcon'
-import type { Bookmark, State, Tab } from '../shared'
+import { tabAddress, type Bookmark, type State, type Tab } from '../shared'
 import { call, type Translate } from './Home'
 export type Draft = Omit<Bookmark, 'id'> & { id?: number }
 export type Command = [string, string, string?, Tab?]
@@ -137,6 +137,89 @@ export function Editor({
     </Overlay>
   )
 }
+export function TabBookmarks({
+  state,
+  t,
+  close,
+  error,
+}: {
+  state: State
+  t: Translate
+  close: (saved?: number) => void
+  error: string
+}) {
+  const [folder, setFolder] = useState('')
+  const [busy, setBusy] = useState(false)
+  const cancel = () => {
+    if (!busy) close()
+  }
+  return (
+    <Overlay close={cancel}>
+      <form
+        className="bookmark-editor bookmark-tabs"
+        onSubmit={async (e) => {
+          e.preventDefault()
+          if (busy || !folder.trim()) return
+          setBusy(true)
+          try {
+            const count = await call('bookmarkTabs', folder.trim())
+            if (typeof count === 'number') close(count)
+          } finally {
+            setBusy(false)
+          }
+        }}
+      >
+        <header>
+          <Star size={19} />
+          <strong>{t('Сохранить вкладки в папку', 'Bookmark all tabs')}</strong>
+          <button className="ib" type="button" title={t('Закрыть', 'Close')} disabled={busy} onClick={cancel}>
+            <X />
+          </button>
+        </header>
+        <label>
+          {t('Папка закладок', 'Bookmarks folder')}
+          <input
+            list="tab-folders"
+            maxLength={240}
+            required
+            disabled={busy}
+            value={folder}
+            onChange={(e) => setFolder(e.target.value)}
+            placeholder={t('Введите название или выберите папку', 'Enter a name or select a folder')}
+          />
+          <datalist id="tab-folders">
+            {state.library.folders.map((f) => (
+              <option key={f} value={f} />
+            ))}
+          </datalist>
+        </label>
+        <p>
+          {t(
+            'Vela добавит сайты из этого окна. Повторы и уже сохранённые адреса будут пропущены.',
+            'Vela will add sites from this window and skip duplicates and existing bookmarks.',
+          )}
+        </p>
+        {state.privateMode && (
+          <p>
+            {t(
+              'Закладки будут доступны только в этом сеансе инкогнито.',
+              'These bookmarks last only for this private session.',
+            )}
+          </p>
+        )}
+        {error && <p role="alert">{error}</p>}
+        <footer>
+          <button type="button" className="neutral" disabled={busy} onClick={cancel}>
+            {t('Отмена', 'Cancel')}
+          </button>
+          <button className="primary" disabled={busy || !folder.trim()}>
+            {t('Сохранить', 'Save')}
+          </button>
+        </footer>
+      </form>
+    </Overlay>
+  )
+}
 export function Palette({
   tabsOnly,
   t,
@@ -154,7 +237,8 @@ export function Palette({
     [index, pick] = useState(0)
   const query = q.trim().toLowerCase()
   const list = commands.filter(
-    ([_, title, , tab]) => title.toLowerCase().includes(query) || tab?.url.toLowerCase().includes(query),
+    ([_, title, , tab]) =>
+      title.toLowerCase().includes(query) || (tab && tabAddress(tab).toLowerCase().includes(query)),
   )
   const current = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
@@ -208,7 +292,9 @@ export function Palette({
                 ))}
               <span>
                 {label}
-                {tabsOnly && tab?.url && <small dir="ltr">{tab.url}</small>}
+                {tab && (tabsOnly || tab.internal) && tabAddress(tab) && (
+                  <small dir="ltr">{tabAddress(tab)}</small>
+                )}
               </span>
               {binding ? <kbd>{binding}</kbd> : <CornerDownLeft size={14} />}
             </button>

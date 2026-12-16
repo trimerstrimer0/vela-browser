@@ -14,6 +14,9 @@ use url::Url;
 
 type ResultOf<T> = Result<T, Box<dyn std::error::Error>>;
 
+const HISTORY_LIMIT: usize = 300;
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
 const SCHEMA: &str = "
     PRAGMA busy_timeout=3000;
     PRAGMA trusted_schema=OFF;
@@ -121,6 +124,17 @@ fn label(title: &str, url: &Url) -> String {
     } else {
         title
     }
+}
+
+fn folder_name(input: &str) -> ResultOf<String> {
+    if input.encode_utf16().count() > 240 {
+        return Err("Имя папки не должно превышать 240 символов.".into());
+    }
+    let name = clean(input, 240);
+    if name.is_empty() {
+        return Err("Укажите имя папки.".into());
+    }
+    Ok(name)
 }
 
 // Vela 1.0 used UTF-16 slicing. A clipped title could leave a single escaped
@@ -258,9 +272,9 @@ impl Store {
                 }
             }
             "forget" => {
-                db.execute("DELETE FROM visits WHERE id=?", [id(&arg)?])?;
-                self.frequent = None;
+                self.forget_many(&json!([arg]))?;
             }
+            "forgetMany" => return Ok(json!(self.forget_many(&arg)?)),
             "clearHistory" => {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute_batch(
@@ -274,14 +288,12 @@ impl Store {
             "addClosed" => self.add_closed(arg)?,
             "takeClosed" => return self.take_closed(arg.as_str()),
             "bookmark" => self.bookmark(serde_json::from_value(arg)?)?,
+            "bookmarkTabs" => return Ok(json!(self.bookmark_tabs(&arg)?)),
             "removeBookmark" => {
                 db.execute("DELETE FROM bookmarks WHERE id=?", [id(&arg)?])?;
             }
             "addFolder" => {
-                let name = clean(string(&arg)?, 240);
-                if name.is_empty() {
-                    return Err("Укажите имя папки.".into());
-                }
+                let name = folder_name(string(&arg)?)?;
                 db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?)", [name])?;
             }
             "removeFolder" => {
@@ -371,6 +383,20 @@ impl Store {
                 db.execute("DELETE FROM permissions", [])?;
             }
             "history" => return Ok(self.history(arg.as_str().unwrap_or_default())?),
+            "historyForHost" => {
+                let input = string(&arg)?.trim();
+                if input.is_empty() || input.len() > 32768 {
+                    return Err("Некорректное имя сайта.".into());
+                }
+                // This is the same serialization as URL.hostname, with no port.
+                let host = url::Host::parse(input).map_err(|_| "Некорректное имя сайта.")?;
+                return Ok(rows(
+                    db,
+                    "SELECT id,url,title,time FROM visits WHERE host=? ORDER BY time DESC,id DESC LIMIT ?",
+                    params![host.to_string(), HISTORY_LIMIT as i64],
+                    visit_row,
+                )?);
+            }
             "downloads" => return Ok(self.downloads()?),
             "data" => return self.data(arg.as_str().unwrap_or_default()),
             _ => return Err("Неизвестная операция хранилища или неверные данные.".into()),
@@ -446,20 +472,86 @@ impl Store {
         Ok(())
     }
 
+    fn bookmark_tabs(&mut self, arg: &Value) -> ResultOf<usize> {
+        let folder = folder_name(string(&arg["folder"])?)?;
+        let tabs = arg["tabs"]
+            .as_array()
+            .ok_or("Некорректный список вкладок.")?;
+        if tabs.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut added = 0;
+        {
+            // A duplicate must leave the original bookmark and its folder intact.
+            let mut insert = tx.prepare(
+                "INSERT INTO bookmarks(url,title,folder,favorite,sidebar)
+                 SELECT ?1,?2,?3,0,0 WHERE NOT EXISTS (SELECT 1 FROM bookmarks WHERE url=?1)",
+            )?;
+            for tab in tabs {
+                let Some(url) = web_url(string(&tab["url"])?) else {
+                    continue;
+                };
+                let title = label(string(&tab["title"])?, &url);
+                added += insert.execute(params![url.as_str(), title, folder])?;
+            }
+        }
+        if added > 0 {
+            tx.execute(
+                "INSERT INTO folders(name) VALUES(?) ON CONFLICT(name) DO NOTHING",
+                [folder],
+            )?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    fn forget_many(&mut self, arg: &Value) -> ResultOf<usize> {
+        let ids = arg
+            .as_array()
+            .filter(|ids| ids.len() <= HISTORY_LIMIT)
+            .ok_or("Некорректный список посещений.")?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        if !ids
+            .iter()
+            .all(|v| matches!(v.as_i64(), Some(1..=MAX_SAFE_INTEGER)))
+        {
+            return Err("Некорректный идентификатор посещения.".into());
+        }
+        // Use Vela's AUTOINCREMENT visit IDs, even for imported records. IN handles
+        // repeated and missing IDs without matching other visits to the same URL.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM visits WHERE id IN (SELECT value FROM json_each(?1))",
+            [arg.to_string()],
+        )?;
+        tx.commit()?;
+        if deleted > 0 {
+            self.frequent = None;
+        }
+        Ok(deleted)
+    }
+
     fn history(&self, query: &str) -> rusqlite::Result<Value> {
         let filter = clean(query, 1024).to_lowercase();
         if filter.is_empty() {
             rows(
                 &self.db,
-                "SELECT id,url,title,time FROM visits ORDER BY time DESC,id DESC LIMIT 300",
-                [],
+                "SELECT id,url,title,time FROM visits ORDER BY time DESC,id DESC LIMIT ?",
+                [HISTORY_LIMIT as i64],
                 visit_row,
             )
         } else {
             rows(
                 &self.db,
-                "SELECT id,url,title,time FROM visits WHERE instr(search,?)>0 ORDER BY time DESC,id DESC LIMIT 300",
-                [filter],
+                "SELECT id,url,title,time FROM visits WHERE instr(search,?)>0 ORDER BY time DESC,id DESC LIMIT ?",
+                params![filter, HISTORY_LIMIT as i64],
                 visit_row,
             )
         }
@@ -679,4 +771,224 @@ fn export_html(db: &Connection, file: &str) -> ResultOf<()> {
     write!(out, "</DL><p>")?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bookmark_tabs_preserves_existing_bookmarks_and_avoids_empty_folders() {
+        let mut store = Store::open("", true).unwrap();
+        store.call("bookmark", json!({"url":"https://saved.test/", "title":"Original", "favorite":true, "sidebar":true, "folder":"Saved"})).unwrap();
+        let original = store.data("").unwrap()["bookmarks"][0].clone();
+        let tabs = json!([
+            {"url":"https://saved.test", "title":"Change"},
+            {"url":"https://NEW.test:443", "title":"First"},
+            {"url":"https://new.test/", "title":"Duplicate"},
+            {"url":"http://read.test/story", "title":""},
+            {"url":"file:///local", "title":"Local"},
+            {"url":"vela://settings", "title":"Settings"}
+        ]);
+        assert_eq!(
+            store
+                .call("bookmarkTabs", json!({"folder":" Tabs ","tabs":tabs}))
+                .unwrap(),
+            2
+        );
+        let data = store.data("").unwrap();
+        assert_eq!(data["bookmarks"][0], original);
+        assert_eq!(data["bookmarks"][1]["title"], "First");
+        assert_eq!(data["bookmarks"][2]["title"], "read.test");
+        for item in &data["bookmarks"].as_array().unwrap()[1..] {
+            assert_eq!(item["folder"], "Tabs");
+            assert_eq!(item["favorite"], false);
+            assert_eq!(item["sidebar"], false);
+        }
+        assert_eq!(data["folders"], json!(["Saved", "Tabs"]));
+        for entries in [
+            tabs,
+            json!([]),
+            json!([{"url":"data:text/plain,skip","title":"Skip"}]),
+        ] {
+            assert_eq!(
+                store
+                    .call("bookmarkTabs", json!({"folder":"Unused", "tabs":entries}))
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(store.data("").unwrap(), data);
+        let one = json!([{"url":"https://next.test/", "title":"More"}]);
+        assert_eq!(
+            store
+                .call("bookmarkTabs", json!({"folder":"Saved", "tabs":one}))
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.data("").unwrap()["folders"], data["folders"]);
+    }
+
+    #[test]
+    fn bookmark_tabs_validates_folder_and_rolls_back_failed_writes() {
+        let mut store = Store::open("", true).unwrap();
+        let tabs = json!([{"url":"https://new.test/", "title":"New"}]);
+        for folder in [String::new(), "  ".into(), "🪁".repeat(121)] {
+            assert!(
+                store
+                    .call("bookmarkTabs", json!({"folder":folder, "tabs":tabs}))
+                    .is_err()
+            );
+        }
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_folder BEFORE INSERT ON folders
+            BEGIN SELECT RAISE(FAIL, 'stop'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .call("bookmarkTabs", json!({"folder":"Failed", "tabs":tabs}))
+                .is_err()
+        );
+        assert_eq!(store.data("").unwrap()["bookmarks"], json!([]));
+        assert_eq!(store.data("").unwrap()["folders"], json!([]));
+        store
+            .db
+            .execute_batch("DROP TRIGGER reject_folder")
+            .unwrap();
+        assert_eq!(
+            store
+                .call(
+                    "bookmarkTabs",
+                    json!({"folder":"🪁".repeat(120), "tabs":tabs})
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn history_for_host_limits_after_matching_and_orders_ties() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path().to_str().unwrap(), false).unwrap();
+        store
+            .db
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<301)
+             INSERT INTO visits(url,title,time,host,search)
+             SELECT 'https://host.test/', 'test', 42, 'host.test', 'test' FROM n;",
+            )
+            .unwrap();
+        for url in [
+            "https://sub.host.test/",
+            "https://other.example/host.test",
+            "http://[::1]:8080/",
+            "https://Пример.РФ/",
+        ] {
+            store
+                .call("visit", json!({"url":url, "title":"host.test"}))
+                .unwrap();
+        }
+        let matches = store.call("historyForHost", json!("HOST.TEST")).unwrap();
+        assert_eq!(matches.as_array().unwrap().len(), HISTORY_LIMIT);
+        assert_eq!(matches[0]["id"], 301);
+        assert_eq!(matches[HISTORY_LIMIT - 1]["id"], 2);
+        for (host, expected) in [
+            ("[::1]", "http://[::1]:8080/"),
+            ("пример.рф", "https://xn--e1afmkfd.xn--p1ai/"),
+        ] {
+            let visits = store.call("historyForHost", json!(host)).unwrap();
+            assert_eq!(visits.as_array().unwrap().len(), 1);
+            assert_eq!(visits[0]["url"], expected);
+        }
+        for invalid in ["", "https://host.test/", "host.test:443", "user@host.test"] {
+            assert!(store.call("historyForHost", json!(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn forget_many_validates_before_writing_and_rolls_back_sql_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path().to_str().unwrap(), false).unwrap();
+        for time in 1..=3 {
+            store
+                .call("visit", json!({"url":"https://batch.test/", "time":time}))
+                .unwrap();
+        }
+        let before = store.data("").unwrap();
+        for bad in [
+            json!(1),
+            json!(null),
+            json!([1, 0]),
+            json!([1, -2]),
+            json!([1, 2.5]),
+            json!([1, "2"]),
+            json!([1, null]),
+            json!([1, MAX_SAFE_INTEGER + 1]),
+            json!(vec![1; HISTORY_LIMIT + 1]),
+        ] {
+            assert!(store.call("forgetMany", bad).is_err());
+        }
+        assert_eq!(store.data("").unwrap(), before);
+        // FAIL can leave earlier rows changed in a single statement. The enclosing
+        // transaction must roll them back as well, whichever row is deleted first.
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_after_one BEFORE DELETE ON visits
+            WHEN (SELECT count(*) FROM visits) = 2 BEGIN SELECT RAISE(FAIL, 'stop'); END;",
+            )
+            .unwrap();
+        assert!(store.call("forgetMany", json!([1, 2, 3])).is_err());
+        assert_eq!(store.data("").unwrap(), before);
+        store
+            .db
+            .execute_batch("DROP TRIGGER fail_after_one")
+            .unwrap();
+        assert_eq!(
+            store
+                .call("forgetMany", json!(vec![1; HISTORY_LIMIT]))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .call("forgetMany", json!([1, MAX_SAFE_INTEGER]))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn forget_many_refreshes_frequent_sites_and_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = Store::open(dir, false).unwrap();
+        let visit =
+            |url: &str, title: &str, time: i64| json!({"url":url,"title":title,"time":time});
+        for entry in [
+            visit("https://one.batch.test/", "first", 1),
+            visit("https://one.batch.test/", "second", 2),
+            visit("https://two.batch.test/", "third", 3),
+            visit("https://three.batch.test/", "fourth", 4),
+        ] {
+            store.call("visit", entry).unwrap();
+        }
+        let complete = |popular| crate::suggest::query(dir, "batch.test", popular).unwrap();
+        assert_eq!(store.frequent().unwrap()[0]["title"], "second");
+        assert_eq!(complete(true)[0]["count"], 2);
+        assert_eq!(store.call("forgetMany", json!([2, 4, 4, 99])).unwrap(), 2);
+        assert_eq!(store.frequent().unwrap(), store.history("").unwrap());
+        for popular in [false, true] {
+            assert_eq!(
+                complete(popular),
+                json!([
+                    {"url":"https://two.batch.test/", "title":"third", "count":1},
+                    {"url":"https://one.batch.test/", "title":"first", "count":1}
+                ])
+            );
+        }
+    }
 }

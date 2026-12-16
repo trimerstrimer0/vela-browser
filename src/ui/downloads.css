@@ -1,0 +1,141 @@
+.toolbar {
+  position: relative;
+}
+/* Stay inside the chrome. A native page view covers content below it. */
+.download-notice {
+  --notice-ink: #7bd8af;
+  position: absolute;
+  z-index: 5;
+  right: 186px;
+  top: 6px;
+  height: 35px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px 0 11px;
+  max-width: min(438px, calc(100% - 487px));
+  background: var(--card);
+  border: 1px solid color-mix(in srgb, var(--notice-ink) 28%, var(--line));
+  border-radius: 9px;
+  box-shadow: 0 2px 7px #0002;
+  font-size: 12px;
+  animation: notice-in 140ms ease-out;
+}
+.download-notice[data-warning='true'] {
+  --notice-ink: #e9b563;
+}
+.light .download-notice {
+  --notice-ink: #147650;
+}
+.light .download-notice[data-warning='true'] {
+  --notice-ink: #945405;
+}
+.download-notice > svg {
+  color: var(--notice-ink);
+}
+.download-notice [role='status'] {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.download-notice strong {
+  font-weight: 550;
+  white-space: nowrap;
+}
+.download-notice bdi {
+  color: var(--icons);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.download-notice button:not(.ib),
+.google-login > button:not(.ib) {
+  color: color-mix(in srgb, var(--accent) 70%, var(--text));
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 7px;
+  border-radius: 5px;
+}
+.download-notice button:hover,
+.google-login > button:hover {
+  background: var(--tint);
+}
+.download-notice .ib,
+.google-login .ib {
+  width: 24px;
+  height: 24px;
+}
+.download-notice .ib > svg,
+.google-login .ib > svg {
+  width: 15px;
+  height: 15px;
+}
+.toolbar:has(.omnibox input:focus) .download-notice {
+  visibility: hidden;
+}
+.feedback > svg {
+  color: var(--icons);
+}
+.google-login {
+  display: flex;
+  flex: none;
+  gap: 10px;
+  align-items: center;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+}
+.google-login > span {
+  flex: 1;
+}
+.google-login > button:not(.ib) {
+  max-width: 42%;
+}
+@media (max-width: 855px) {
+  .download-notice bdi {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(100%);
+  }
+}
+@keyframes notice-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .download-notice {
+    animation: none;
+  }
+}
+.download-flight,
+.download-ring {
+  position: absolute;
+  z-index: 8;
+  pointer-events: none;
+  opacity: 0;
+  border-radius: 8px;
+}
+.download-flight {
+  width: 29px;
+  height: 29px;
+  display: grid;
+  place-items: center;
+  color: white;
+  background: color-mix(in srgb, var(--accent) 85%, #151943);
+  border: 1px solid #ffffff42;
+  box-shadow: 0 3px 9px #0003;
+}
+.download-ring {
+  inset: 1px;
+  border: 2px solid var(--accent);
+  background: var(--tint);
+}
+.toolbar > .ib:has(.download-flight) {
+  z-index: 7;
+}

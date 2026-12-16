@@ -16,6 +16,7 @@ type Hooks = {
   changed: () => void
   visit: (url: string, title: string) => void
   closed: (tab: Tab) => void
+  canReopen?: () => boolean
   key: (input: Input) => boolean
   shellNavigation?: (direction: 'back' | 'forward') => void
   settings: () => Settings
@@ -140,6 +141,7 @@ class Page {
   // A newly opened, uncommitted tab might deliver an attachment instead of a document.
   initial = false
   returnAfterDownload?: string
+  settingsReturnId?: string
   private deferredIcon?: string
   // These entries exist only in the shell. Chromium only sees web URLs.
   private previousShell?: 'home' | 'settings'
@@ -201,7 +203,7 @@ class Page {
   back() {
     const history = this.wc?.navigationHistory
     if (history?.canGoBack()) history.goBack()
-    else if (this.previousShell === 'settings') this.owner.returnToSettings(this)
+    else if (this.previousShell === 'settings') this.showShell('settings')
     else if (this.previousShell === 'home') this.showShell()
   }
 
@@ -248,7 +250,8 @@ class Page {
   }
 
   canRestore() {
-    return !this.initial && (!this.data.url || allowed(this.data.url))
+    // Deferred links and unopened folder bookmarks are restorable until their first request starts.
+    return (!this.initial || !!this.data.sleeping) && (!this.data.url || allowed(this.data.url))
   }
 
   // A will-download event may be delivered immediately before or after
@@ -564,12 +567,13 @@ class Page {
       } else if (!this.committed && !tab.error && !wc.getURL()) {
         // A direct download or cancelled first request leaves an empty renderer.
         if (this.initial) this.downloadStarted()
-        else if (this.previousShell === 'settings') this.owner.returnToSettings(this, true)
+        else if (this.previousShell === 'settings') this.showShell('settings')
         else this.showShell()
         return
       }
       this.updateNavigation()
       this.owner.pageChanged(this)
+      this.owner.afterLoad()
     })
     wc.on('page-title-updated', (_e, title) => {
       if (!current() || tab.error || !this.committed) return
@@ -647,12 +651,14 @@ function onDownload(_event: Electron.Event, _item: Electron.DownloadItem, wc: We
 }
 
 export class Tabs {
+  static ownerOf(wc: WebContents) {
+    return pagesByContent.get(wc)?.owner
+  }
   private pages: Page[] = []
   private readonly pending = new Map<Page, { openerId: string; foreground: boolean; timer: NodeJS.Timeout }>()
   private readonly visible = new Set<WebContentsView>()
   private focusOnLayout?: Page
   private selected?: Page
-  private settingsReturnId?: string
   private companion?: Page
   private activeRight = false
   private bounds: Rectangle | null = null
@@ -661,6 +667,7 @@ export class Tabs {
   private gone = false
   private scanning?: Promise<number>
   private readonly sleeper: NodeJS.Timeout
+  private burst?: NodeJS.Timeout
   private readonly resize = () => this.paint()
   // Windows emits an app command for buttons outside Chromium's input target
   // and for mouse drivers that send browser commands directly.
@@ -739,11 +746,25 @@ export class Tabs {
     )
   }
 
-  private atLimit(minimum: number) {
-    if (!minimum) return false
+  private liveCountExceeds(limit: number) {
     let live = 0
-    for (const page of this.pages) if (page.data.url && page.wc && ++live > minimum) return false
-    return true
+    for (const page of this.pages) if (page.data.url && page.wc && ++live > limit) return true
+    return false
+  }
+
+  afterLoad() {
+    // Batch simultaneous completions. Rust decides which pages are old enough.
+    if (this.gone || this.burst || this.pages.length <= 12) return
+    const { sleepMinutes, maxLiveTabs } = this.hooks.settings()
+    if (!(sleepMinutes > 0 && maxLiveTabs > 0) || this.pages.length <= maxLiveTabs * 4) return
+    this.burst = setTimeout(() => {
+      this.burst = undefined
+      if (this.liveCountExceeds(Math.max(12, maxLiveTabs * 4))) void this.reclaim('auto').catch(() => {})
+    }, 75).unref()
+  }
+
+  private atLimit(minimum: number) {
+    return minimum > 0 && !this.liveCountExceeds(minimum)
   }
 
   private async scan(mode: 'manual' | 'auto') {
@@ -813,9 +834,6 @@ export class Tabs {
     if (internal === 'settings') return this.english() ? 'Settings' : 'Настройки'
     return this.english() ? 'New tab' : 'Новая вкладка'
   }
-  private settingsPage() {
-    return this.pages.find((p) => p.data.internal === 'settings')
-  }
   private lookup(id: string) {
     return this.pages.find((p) => p.data.id === id)
   }
@@ -828,17 +846,9 @@ export class Tabs {
     this.focusOnLayout = undefined
     this.pages = []
     this.selected = this.companion = undefined
-    this.settingsReturnId = undefined
     this.activeRight = false
     for (const tab of data?.tabs || []) {
       if (!tab || (tab.url !== '' && !allowed(tab.url))) continue
-      if (tab.url === '' && tab.internal === 'settings') {
-        const existing = this.settingsPage()
-        if (existing) {
-          if (tab.id === data?.active) this.selected = existing
-          continue
-        }
-      }
       const page = new Page(this, tab.url, tab)
       this.pages.push(page)
       if (tab.id === data?.active) this.selected = page
@@ -1022,34 +1032,64 @@ export class Tabs {
     this.pages.push(page)
     if (foreground || !this.selected) this.select(page.data.id)
     else {
-      page.wake()
+      // Plain background links can wait for selection. Never defer a site-owned popup or POST.
+      const { sleepMinutes, maxLiveTabs } = this.hooks.settings()
+      if (url && sleepMinutes > 0 && maxLiveTabs > 0 && this.liveCountExceeds(maxLiveTabs - 1)) {
+        page.data.sleeping = true
+      } else page.wake()
       this.refresh()
     }
   }
 
-  openSettings(section?: string) {
+  openGroup(rows: { url: string; title: string }[]): number {
+    if (this.gone || this.win.isDestroyed()) return 0
+    const start = this.pages.length
+    for (const { url, title } of rows) {
+      if (!allowed(url)) continue
+      // As in restore(), only a selected page needs a live WebContentsView.
+      const page = new Page(this, url, { title })
+      page.initial = true
+      this.pages.push(page)
+    }
+    const count = this.pages.length - start
+    if (count) {
+      const first = this.pages[start]
+      first.returnAfterDownload = this.selected?.data.id
+      this.select(first.data.id)
+    }
+    return count
+  }
+
+  openSettings(section?: string, mode: 'reuse' | 'new' | 'search' = 'reuse') {
     if (this.gone) return
-    let page = this.settingsPage()
+    const target = sectionId(section)
+    const current = this.selected?.data.internal === 'settings' ? this.selected : undefined
+    let page: Page | undefined
+    if (mode === 'reuse') page = current || this.pages.find((p) => p.data.internal === 'settings')
+    if (
+      mode === 'search' &&
+      target &&
+      !this.pages.some((p) => p.data.internal === 'settings' && p.data.section === target)
+    )
+      page = current
     if (!page) {
       page = new Page(this, '', { internal: 'settings' })
       this.pages.push(page)
     }
-    page.data.section = sectionId(section) || page.data.section || 'appearance'
+    page.data.section = target || page.data.section || 'appearance'
     this.select(page.data.id)
   }
 
-  returnToSettings(page: Page, cancelled = false) {
-    // A separate settings tab may have opened since navigation began.
-    const existing = this.settingsPage()
-    if (!existing) page.showShell('settings')
-    else {
-      const selected = this.selected === page
-      if (cancelled) {
-        page.release()
-        this.remove(page)
-      }
-      if (selected) this.select(existing.data.id)
-    }
+  duplicate(id: string) {
+    const source = this.lookup(id)?.data
+    if (!source) return
+    if (source.internal === 'settings') this.openSettings(source.section, 'new')
+    else this.open(source.url)
+  }
+
+  navigateFromSearch(url: string) {
+    if (url && this.pages.some((p) => p.data.url === url)) this.open(url)
+    else this.navigate(url)
   }
 
   navigate(url: string) {
@@ -1075,7 +1115,7 @@ export class Tabs {
     if (!page || this.gone) return
     if (page !== this.selected) {
       this.exitPageFullscreen()
-      if (page.data.internal === 'settings') this.settingsReturnId = this.selected?.data.id
+      if (page.data.internal === 'settings') page.settingsReturnId = this.selected?.data.id
       if (this.selected) this.selected.lastActive = Date.now()
       if (this.companion) this.companion.lastActive = Date.now()
       if (this.companion === page) this.focused(page)
@@ -1098,8 +1138,8 @@ export class Tabs {
     if (page === this.companion) this.companion = undefined
     if (page === this.selected) {
       const previous =
-        page.data.internal === 'settings' && this.settingsReturnId
-          ? this.lookup(this.settingsReturnId)
+        page.data.internal === 'settings' && page.settingsReturnId
+          ? this.lookup(page.settingsReturnId)
           : (attachment || page.initial) && page.returnAfterDownload
             ? this.lookup(page.returnAfterDownload)
             : undefined
@@ -1166,16 +1206,6 @@ export class Tabs {
       )
     const page = this.lookup(id)
     if (!page || this.gone || destination.gone || destination.win.isDestroyed()) return
-    if (page.data.internal === 'settings') {
-      const existing = destination.settingsPage()
-      if (existing) {
-        this.remove(page)
-        existing.data.section = page.data.section
-        destination.move(existing.data.id, index)
-        destination.select(existing.data.id)
-        return
-      }
-    }
     if (page === this.full) this.exitPageFullscreen()
     if (page.view) {
       page.view.setVisible(false)
@@ -1284,17 +1314,56 @@ export class Tabs {
     this.activeWeb()?.stopFindInPage('clearSelection')
   }
 
+  private openRight(anchor: Page) {
+    const index = this.pages.indexOf(anchor)
+    if (index < 0 || this.gone || this.win.isDestroyed()) return
+    const page = new Page(this, '')
+    this.insert(page, index + 1)
+    this.select(page.data.id)
+    this.hooks.command('focusAddress')
+  }
+
+  private closeRelative(anchor: Page, rightOnly: boolean) {
+    const index = this.pages.indexOf(anchor)
+    if (index < 0 || this.gone || this.win.isDestroyed()) return
+    const targets = this.pages.filter(
+      (page, i) => page !== anchor && !page.data.pinned && (!rightOnly || i > index),
+    )
+    // Avoid waking discarded pages in succession as the active tab closes.
+    if (this.selected && targets.includes(this.selected)) this.select(anchor.data.id)
+    // The existing reopen command pops one entry at a time and appends it on the right.
+    for (const page of targets.reverse()) this.close(page.data.id)
+  }
+
+  private reloadTab(page: Page) {
+    if (this.gone || this.win.isDestroyed() || !this.pages.includes(page)) return
+    if (!allowed(page.data.url) || page.data.loading) return
+    if (page === this.selected) return this.reload()
+    if (page.data.error) page.load(page.data.url)
+    else if (page.wc) page.wc.reload()
+    else page.wake()
+    this.refresh()
+  }
+
   menu(id: string) {
     const p = this.lookup(id)
     if (!p || this.win.isDestroyed()) return
     const en = this.english()
     const { url, muted, pinned } = p.data
+    const index = this.pages.indexOf(p)
     const menu: MenuItemConstructorOptions[] = [
       { label: en ? 'New tab' : 'Новая вкладка', click: () => this.open() },
+      { label: en ? 'New tab to the right' : 'Новая вкладка справа', click: () => this.openRight(p) },
+      separator,
+      {
+        label: en ? 'Reload tab' : 'Обновить вкладку',
+        enabled: allowed(url) && !p.data.loading,
+        click: () => this.reloadTab(p),
+      },
       {
         label: en ? 'Duplicate' : 'Дублировать',
-        enabled: !p.data.internal && (!url || allowed(url)),
-        click: () => this.open(url),
+        enabled: !url || allowed(url),
+        click: () => this.duplicate(id),
       },
       { label: pinned ? (en ? 'Unpin' : 'Открепить') : en ? 'Pin' : 'Закрепить', click: () => this.pin(id) },
       {
@@ -1319,11 +1388,22 @@ export class Tabs {
       {
         label: en ? 'Close other tabs' : 'Закрыть другие вкладки',
         enabled: this.pages.some((x) => !x.data.pinned && x !== p),
-        click: () => {
-          for (const x of [...this.pages]) if (x !== p && !x.data.pinned) this.close(x.data.id)
-        },
+        click: () => this.closeRelative(p, false),
+      },
+      {
+        label: en ? 'Close tabs to the right' : 'Закрыть вкладки справа',
+        enabled: this.pages.some((x, i) => i > index && !x.data.pinned),
+        click: () => this.closeRelative(p, true),
       },
       { label: en ? 'Close tab' : 'Закрыть вкладку', click: () => this.close(id) },
+      {
+        label: en ? 'Reopen closed tab' : 'Вернуть закрытую вкладку',
+        accelerator: 'Ctrl+Shift+T',
+        enabled: !!this.hooks.canReopen?.(),
+        click: () => {
+          if (!this.gone && !this.win.isDestroyed() && this.hooks.canReopen?.()) this.hooks.command('reopen')
+        },
+      },
     ]
     Menu.buildFromTemplate(menu).popup({ window: this.win })
   }
@@ -1415,6 +1495,7 @@ export class Tabs {
     if (this.gone) return
     this.gone = true
     clearInterval(this.sleeper)
+    clearTimeout(this.burst)
     const users = (sessionUsers.get(this.ses) || 1) - 1
     if (users) sessionUsers.set(this.ses, users)
     else {

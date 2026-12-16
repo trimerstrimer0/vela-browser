@@ -1,34 +1,12 @@
-import { BrowserWindow, dialog, session } from 'electron'
+import { BrowserWindow, dialog, session, shell } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises'
 import { win32 as path } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isLocalDrive } from './native'
+import type { Download } from '../shared'
+import { downloadTarget, previewTypes as types } from '../download-types'
 
-const textTypes = ['txt', 'log', 'md', 'csv', 'tsv', 'json', 'xml', 'css', 'yaml', 'yml', 'ini', 'toml']
-const types = new Map<string, string>([
-  ...textTypes.map((ext): [string, string] => [ext, 'text/plain']),
-  ['htm', 'text/html'],
-  ['html', 'text/html'],
-  ['pdf', 'application/pdf'],
-  ['png', 'image/png'],
-  ['jpeg', 'image/jpeg'],
-  ['jpg', 'image/jpeg'],
-  ['webp', 'image/webp'],
-  ['gif', 'image/gif'],
-  ['avif', 'image/avif'],
-  ['bmp', 'image/bmp'],
-  ['ico', 'image/x-icon'],
-  ['mp3', 'audio/mpeg'],
-  ['ogg', 'audio/ogg'],
-  ['wav', 'audio/wav'],
-  ['flac', 'audio/flac'],
-  ['m4a', 'audio/mp4'],
-  ['opus', 'audio/ogg'],
-  ['webm', 'video/webm'],
-  ['mp4', 'video/mp4'],
-  ['ogv', 'video/ogg'],
-])
 const maxText = 8 * 1024 * 1024
 const reserved = /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i
 
@@ -79,7 +57,7 @@ async function openRegular(name: string) {
       info.size > Number.MAX_SAFE_INTEGER
     )
       throw Error()
-    return { file, size: Number(info.size) }
+    return { file, size: Number(info.size), info }
   } catch (e) {
     await file.close()
     throw e
@@ -238,6 +216,101 @@ function wrapper(mime: string, source: string, en: boolean) {
     ? 'body{font:16px/1.5 system-ui;margin:24px;overflow-wrap:anywhere} img{max-width:100%}'
     : 'html{color-scheme:dark;background:#101113;color:#f2f3f5}body{margin:0;display:grid;min-height:100vh;place-items:center}img,video{max-width:100vw;max-height:100vh}audio{width:min(90vw,500px)}pre{margin:0;box-sizing:border-box;width:100%;align-self:start;padding:24px;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 Consolas,monospace}'
   return '<!doctype html><meta charset="utf-8"><style>' + css + '</style><body>' + body + '</body>'
+}
+
+// External launches are restricted to known document/archive containers. The
+// header is a quick format check, not a verdict about the contents of an archive.
+async function matchesContainer(file: FileHandle, name: string, size: number) {
+  const header = (await readBytes(file, Math.min(8, size))).toString('hex')
+  switch (path.extname(name).toLowerCase()) {
+    case '.7z':
+      return header.startsWith('377abcaf271c')
+    case '.rar':
+      return header.startsWith('526172211a0700') || header === '526172211a070100'
+    case '.zip':
+      return header.startsWith('504b0304') || header.startsWith('504b0506')
+    default:
+      // Modern Office and OpenDocument files are ZIP packages.
+      return header.startsWith('504b0304')
+  }
+}
+
+// The main process resolves the id to a stored record before calling this API.
+// Do not accept a path or an application choice from the renderer.
+export async function openDownload(
+  parent: BrowserWindow,
+  row: Download | undefined,
+  en = false,
+): Promise<boolean> {
+  if (parent.isDestroyed()) return false
+  const t = (ru: string, eng: string) => (en ? eng : ru)
+  const target = downloadTarget(row)
+  if (!row || !target)
+    throw Error(t('Эту загрузку нельзя открыть напрямую.', 'This download cannot be opened directly.'))
+  if (target === 'preview') return openLocalFile(parent, row.path, en)
+
+  let reason = t(
+    'Файл недоступен. Проверьте его в папке загрузок.',
+    'File unavailable. Check the download folder.',
+  )
+  try {
+    const name = localPath(row.path)
+    if (!name || process.platform !== 'win32' || !isLocalDrive(name.slice(0, 3))) throw Error()
+    const { file, size, info } = await openRegular(name)
+    try {
+      if (size !== row.received || !(await matchesContainer(file, name, size))) {
+        reason = t(
+          'Файл изменился или не соответствует формату.',
+          'The file has changed or its format does not match.',
+        )
+        throw Error()
+      }
+    } finally {
+      await file.close()
+    }
+    if (parent.isDestroyed()) return false
+    const { response } = await dialog.showMessageBox(parent, {
+      type: 'question',
+      title: 'Vela',
+      message: t(
+        'Открыть файл в приложении Windows по умолчанию?',
+        'Open the file in the default Windows app?',
+      ),
+      detail:
+        name +
+        '\n\n' +
+        t('Открывайте файлы только из надёжных источников.', 'Only open files from sources you trust.'),
+      buttons: [t('Отмена', 'Cancel'), t('Открыть', 'Open')],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    })
+    if (response !== 1 || parent.isDestroyed()) return false
+    // Recheck the path and file identity after the user has answered the dialog.
+    const current = await openRegular(name)
+    try {
+      if (
+        info.dev !== current.info.dev ||
+        info.ino !== current.info.ino ||
+        info.size !== current.info.size ||
+        info.ctimeNs !== current.info.ctimeNs ||
+        info.mtimeNs !== current.info.mtimeNs
+      )
+        throw Error()
+      if (parent.isDestroyed()) return false
+      reason = t(
+        'Не удалось открыть файл. Проверьте приложение по умолчанию в Windows.',
+        'Could not open file. Check the default app in Windows.',
+      )
+      if (await shell.openPath(name)) throw Error()
+      return true
+    } finally {
+      await current.file.close()
+    }
+  } catch {
+    if (parent.isDestroyed()) return false
+    throw Error(reason)
+  }
 }
 
 export async function openLocalFile(parent: BrowserWindow, value?: string, en = false): Promise<boolean> {

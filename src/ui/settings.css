@@ -361,7 +361,7 @@
   background: var(--card);
   color: var(--text);
 }
-.vp-settings .vp-primary {
+.vp-settings button.vp-primary {
   background: color-mix(in srgb, var(--accent) 82%, #141731);
   border-color: transparent;
   color: #fff;

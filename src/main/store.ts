@@ -74,13 +74,26 @@ export class Store {
     return this.db.call('takeClosed', id) ?? undefined
   }
   forget(id: number) {
-    this.db.call('forget', id)
+    this.forgetMany([id])
+  }
+  forgetMany(ids: number[]): number {
+    if (!Array.isArray(ids) || ids.length > 300) throw new Error('Некорректный список посещений.')
+    for (const id of ids) {
+      if (!Number.isSafeInteger(id) || id < 1) throw new Error('Некорректный идентификатор посещения.')
+    }
+    if (!ids.length) return 0
+    if (this.pending) throw new Error('Дождитесь завершения импорта.')
+    return this.db.call('forgetMany', ids)
   }
   clearHistory() {
     this.db.call('clearHistory')
   }
   bookmark(b: BookmarkDraft) {
     this.db.call('bookmark', b)
+  }
+  bookmarkTabs(folder: string, tabs: { url: string; title: string }[]): number {
+    if (this.pending) throw new Error('Дождитесь завершения импорта.')
+    return this.db.call('bookmarkTabs', { folder, tabs })
   }
   removeBookmark(id: number) {
     this.db.call('removeBookmark', id)
@@ -148,6 +161,9 @@ export class Store {
   }
   history(query = ''): Visit[] {
     return this.db.call('history', query)
+  }
+  historyForHost(host: string): Visit[] {
+    return this.db.call('historyForHost', host)
   }
   downloads(): Download[] {
     return this.db.call('downloads')

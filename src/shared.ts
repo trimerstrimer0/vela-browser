@@ -14,6 +14,7 @@ export interface BrowserProfile {
   name: string
   bookmarks: boolean
   history: boolean
+  blockThirdParty?: boolean
 }
 export interface Tab {
   internal?: 'settings'
@@ -31,6 +32,9 @@ export interface Tab {
   audible?: boolean
   muted?: boolean
   sleeping?: boolean
+}
+export function tabAddress(tab: Tab) {
+  return tab.internal === 'settings' ? 'vela://settings/' + (tab.section || 'appearance') : tab.url
 }
 export interface SavedWindow {
   tabs: Tab[]
@@ -99,8 +103,8 @@ export const defaults = {
   showFrequent: true,
   showClosed: true,
   restore: true,
-  sleepMinutes: 30,
-  maxLiveTabs: 5,
+  sleepMinutes: 5,
+  maxLiveTabs: 3,
   suggestions: 'popular' as 'popular' | 'recent' | 'off',
   defaultZoom: 100,
   language: 'ru',
@@ -109,10 +113,12 @@ export const defaults = {
   blockTrackers: true,
   blockCookies: true,
   askDownloadLocation: false,
+  downloadNotifications: true,
   downloadDir: '',
   permissions: 'ask' as 'ask' | 'deny',
   clearOnExit: false,
   alwaysHttps: false,
+  allowPasskeys: false,
   commandKey: 'K',
   aiEnabled: false,
   endpoint: '',

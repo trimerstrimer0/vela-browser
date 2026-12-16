@@ -9,10 +9,12 @@ import {
   type WebContents,
 } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { parseDictionary } from 'structured-headers'
 import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { blockRequest, site } from './native'
 import type { Download } from '../shared'
+import { hasActiveExtension } from '../download-types'
 import type { Store } from './store'
 
 function webOrigin(input: string) {
@@ -112,28 +114,11 @@ const permissionNames: Record<string, string> = {
 const reserved = /^(con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i
 // Unknown document formats can save automatically. Flag known active formats even
 // when a second extension follows them or Unicode disguises the extension.
-const activeExtensions = new Set([
-  ...'exe msi msix msixbundle msp mst msu com scr pif cpl appx appxbundle appinstaller application gadget'.split(
-    ' ',
-  ),
-  ...'bat cmd ps1 ps1xml psd1 psm1 vb vbs vbe wsc wsf wsh js mjs jse hta shb shs sct py pyw pl rb sh bash command'.split(
-    ' ',
-  ),
-  ...'lnk url reg jar jnlp dll ocx chm scf inf ins isp msc desktop dmg pkg iso img vhd vhdx rdp'.split(' '),
-  ...'settingcontent-ms library-ms search-ms html htm xhtml mht mhtml svg svgz'.split(' '),
-  ...'docm dotm xlsm xltm xlam xll xlm xla pptm ppsm potm ppam sldm'.split(' '),
-])
 const activeContent =
   /^(?:application\/(?:vnd\.microsoft\.portable-executable|x-msdownload|x-dosexec|x-msdos-program|x-msi|x-sh|x-executable|java-archive|xhtml\+xml|(?:x-)?javascript)|text\/(?:html|javascript)|image\/svg\+xml)(?:$|;)/i
 function requiresConfirmation(item: DownloadItem, name: string) {
   const raw = item.getFilename()
-  const parts = name.normalize('NFKC').toLowerCase().split('.')
-  if (
-    name !== raw ||
-    parts.slice(1).some((part) => activeExtensions.has(part.trim())) ||
-    activeContent.test(item.getMimeType())
-  )
-    return true
+  if (name !== raw || hasActiveExtension(name) || activeContent.test(item.getMimeType())) return true
   // Chromium may already have replaced Unicode control marks in the suggested name.
   const header = item.getContentDisposition()
   if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(header)) return true
@@ -227,6 +212,11 @@ export class Protection {
     private readonly store: Store,
     private readonly changed: () => void,
     private readonly downloadsChanged: () => void = changed,
+    private readonly downloadEvent?: (
+      wc: WebContents | undefined,
+      phase: 'started' | 'completed' | 'interrupted',
+      row: Download,
+    ) => void,
   ) {
     const filter = { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }
     const compatible = compatibilityCheck(store)
@@ -245,12 +235,39 @@ export class Protection {
       respond({ requestHeaders: headers })
     })
     ses.webRequest.onHeadersReceived(filter, (details, respond) => {
-      const headers = details.responseHeaders
-      if (!store.settings().blockCookies || !headers) return respond({})
-      const keys = Object.keys(headers).filter((k) => /^set-cookie2?$/i.test(k))
-      if (!keys.length || !thirdParty(details) || compatible(details)) return respond({})
-      for (const key of keys) delete headers[key]
-      respond({ responseHeaders: headers, statusLine: details.statusLine })
+      const headers = details.responseHeaders ?? {}
+      const prefs = store.settings()
+      let changed = false
+      if (
+        !prefs.allowPasskeys &&
+        (details.resourceType === 'mainFrame' || details.resourceType === 'subFrame') &&
+        /^https?:\/\//i.test(details.url)
+      ) {
+        // Chromium resolves duplicate dictionary keys using the last value. Keep all other site policies.
+        const keys = Object.keys(headers).filter((key) => key.toLowerCase() === 'permissions-policy')
+        const policies = keys.flatMap((key) => headers[key]).filter((value) => value.trim())
+        // An invalid Structured Field invalidates the whole combined header in Chromium,
+        // including our appended restriction. Such a site header already has no effect.
+        try {
+          parseDictionary(policies.join(', '))
+        } catch {
+          policies.length = 0
+        }
+        for (const key of keys) delete headers[key]
+        headers[keys[0] || 'Permissions-Policy'] = [
+          ...policies,
+          'publickey-credentials-get=(), publickey-credentials-create=()',
+        ]
+        changed = true
+      }
+      if (prefs.blockCookies) {
+        const keys = Object.keys(headers).filter((k) => /^set-cookie2?$/i.test(k))
+        if (keys.length && thirdParty(details) && !compatible(details)) {
+          for (const key of keys) delete headers[key]
+          changed = true
+        }
+      }
+      respond(changed ? { responseHeaders: headers, statusLine: details.statusLine } : {})
     })
     ses.setDevicePermissionHandler(() => false)
     ses.setDisplayMediaRequestHandler((_request, reply) => reply(null))
@@ -433,7 +450,8 @@ export class Protection {
       total: item.getTotalBytes(),
       time: Date.now(),
     }
-    let last = 0
+    let last = 0,
+      announced = false
     const refresh = (finalState?: string) => {
       if (this.disposed) return
       row.path = item.getSavePath() || row.path
@@ -445,6 +463,12 @@ export class Protection {
       try {
         this.store.recordDownload(row)
         this.downloadsChanged()
+        if (!announced && row.path && (row.state === 'progressing' || row.state === 'completed')) {
+          announced = true
+          this.downloadEvent?.(wc, 'started', row)
+        }
+        if (finalState === 'completed' || finalState === 'interrupted')
+          this.downloadEvent?.(wc, finalState, row)
       } catch (error) {
         console.error('Vela download state', error)
       }

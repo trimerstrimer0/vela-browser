@@ -56,6 +56,7 @@ for (const name of [
   'lucide-react',
   'simple-icons',
   '@mozilla/readability',
+  'structured-headers',
 ]) {
   const path = ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'LICENSE-MIT', 'LICENSE-MIT.txt', 'LICENSE-MPL-2.0']
     .map((f) => 'node_modules/' + name + '/' + f)

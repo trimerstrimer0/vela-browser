@@ -1,9 +1,22 @@
-import React, { useState } from 'react'
-import { ArrowDownToLine, FileUp, LoaderCircle, RefreshCw, Search } from 'lucide-react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
+import {
+  ArrowDownToLine,
+  Bookmark,
+  CircleCheck,
+  FileUp,
+  History,
+  LoaderCircle,
+  RefreshCw,
+  Search,
+  TriangleAlert,
+  X,
+} from 'lucide-react'
 import type { BrowserProfile as Source, ImportResult } from '../shared'
 import './import.css'
 
 type Failure = { error: string }
+type Prepared = Omit<Source, 'id'> & { ticket: string; destination: string }
+type Choices = { passwordManager: boolean; cookiePreference: boolean }
 const historyWarnings: Record<NonNullable<ImportResult['historyWarning']>, [string, string]> = {
   busy: [
     'Файл истории занят. Закройте исходный браузер и повторите импорт.',
@@ -44,17 +57,161 @@ type Props = {
   profile: string
 }
 
+function browserName(name: string, t: Props['t']) {
+  return name === 'Яндекс Браузер' ? t(name, 'Yandex Browser') : name
+}
+
+function ImportReview({
+  t,
+  review,
+  cancel,
+  confirm,
+}: {
+  t: Props['t']
+  review: Prepared
+  cancel: () => void
+  confirm: (choices: Choices) => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const cancelButton = useRef<HTMLButtonElement>(null)
+  const title = useId()
+  const details = useId()
+  const [passwordManager, setPasswordManager] = useState(false)
+  const [cookiePreference, setCookiePreference] = useState(false)
+  const hasPreference = typeof review.blockThirdParty === 'boolean'
+
+  useLayoutEffect(() => {
+    const modal = dialog.current!
+    modal.showModal()
+    cancelButton.current?.focus({ preventScroll: true })
+    return () => modal.close()
+  }, [])
+
+  return (
+    <dialog
+      ref={dialog}
+      className="vp-import-dialog"
+      aria-labelledby={title}
+      aria-describedby={details}
+      onCancel={(event) => {
+        event.preventDefault()
+        cancel()
+      }}
+    >
+      <h3 id={title}>{t('Импортировать данные?', 'Import data?')}</h3>
+      <div id={details}>
+        <dl className="vp-import-profiles">
+          <dt>{t('Откуда', 'From')}</dt>
+          <dd>
+            {browserName(review.browser, t)} · <bdi>{review.name}</bdi>
+          </dd>
+          <dt>{t('Куда', 'To')}</dt>
+          <dd>
+            Vela · <bdi>{review.destination}</bdi>
+          </dd>
+        </dl>
+        <ul className="vp-import-categories">
+          {review.bookmarks && (
+            <li>
+              <Bookmark size={15} aria-hidden />
+              {t('Закладки и папки', 'Bookmarks and folders')}
+            </li>
+          )}
+          {review.history && (
+            <li>
+              <History size={15} aria-hidden />
+              {t('История посещений', 'Browsing history')}
+            </li>
+          )}
+        </ul>
+        <p>{t('Пароли и cookies не копируются.', 'Passwords and cookies are not copied.')}</p>
+      </div>
+      <div className="vp-import-options">
+        <label>
+          <input
+            type="checkbox"
+            name="passwordManager"
+            checked={passwordManager}
+            onChange={(event) => setPasswordManager(event.target.checked)}
+          />
+          <span className="vp-copy">
+            {t('Пароли · открыть Google Менеджер паролей', 'Passwords · open Google Password Manager')}
+            <small>{t('Откроется в браузере по умолчанию.', 'Opens in your default browser.')}</small>
+          </span>
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            name="cookiePreference"
+            checked={cookiePreference}
+            onChange={(event) => setCookiePreference(event.target.checked)}
+          />
+          <span className="vp-copy">
+            {hasPreference
+              ? t('Cookies · перенести настройку', 'Cookies · import preference')
+              : t('Cookies · блокировать сторонние', 'Cookies · block third-party cookies')}
+            <small>
+              {!hasPreference
+                ? t(
+                    'У исходного профиля нет явной настройки. Применить блокировку в Vela.',
+                    'The source profile has no explicit preference. Enable blocking in Vela.',
+                  )
+                : review.blockThirdParty
+                  ? t('Блокировать сторонние cookies в Vela.', 'Block third-party cookies in Vela.')
+                  : t('Разрешать сторонние cookies в Vela.', 'Allow third-party cookies in Vela.')}
+            </small>
+          </span>
+        </label>
+      </div>
+      <div className="vp-actions">
+        <button type="button" className="vp-btn vp-import-cancel" ref={cancelButton} onClick={cancel}>
+          {t('Отмена', 'Cancel')}
+        </button>
+        <button
+          type="button"
+          className="vp-primary vp-import-confirm"
+          onClick={() => confirm({ passwordManager, cookiePreference })}
+        >
+          {t('Импортировать', 'Import')}
+        </button>
+      </div>
+    </dialog>
+  )
+}
+
 export function ImportPanel({ t, call, profile }: Props) {
   const [sources, setSources] = useState<Source[] | null>(null)
   const [selected, setSelected] = useState('')
   const [types, setTypes] = useState({ bookmarks: false, history: false })
-  const [busy, setBusy] = useState<'scan' | 'browser' | 'html' | null>(null)
-  const [message, setMessage] = useState<string | ImportResult>('')
+  const [busy, setBusy] = useState<'scan' | 'prepare' | 'browser' | 'html' | null>(null)
+  const [message, setMessage] = useState<string | ImportResult | Failure>('')
+  const [review, setReview] = useState<Prepared | null>(null)
+  const ticket = useRef<string | null>(null)
+  const mounted = useRef(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const notice = useRef<HTMLDivElement>(null)
   const source = sources?.find((s) => s.id === selected)
-  const pending = busy !== null
+  const pending = busy !== null || !!review
+  const warning = typeof message !== 'string' && ('error' in message || !!message.historyWarning)
+  const NoticeIcon = warning ? TriangleAlert : CircleCheck
   const spinner = <LoaderCircle className="vp-spin" size={15} aria-hidden />
   const number = (value: number) => value.toLocaleString(t('ru-RU', 'en-US'))
   const noNew = t('Новых записей нет. Повторы пропущены.', 'No new entries. Duplicates were skipped.')
+  const failed = { error: t('Не удалось выполнить импорт. Повторите попытку.', 'Import failed. Try again.') }
+  const scanFailed = t('Не удалось найти профили. Повторите поиск.', 'Could not list profiles. Try again.')
+
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (ticket.current) void call('cancelImport', { ticket: ticket.current }).catch(() => {})
+      ticket.current = null
+    }
+  }, [call])
+
+  useLayoutEffect(() => {
+    if (message) notice.current?.scrollIntoView({ block: 'nearest' })
+  }, [message])
 
   function summary(result: ImportResult) {
     const b = number(result.bookmarks)
@@ -88,30 +245,63 @@ export function ImportPanel({ t, call, profile }: Props) {
       if (!Array.isArray(found)) {
         setSources(null)
         choose()
-        setMessage(
-          found?.error ||
-            t('Не удалось найти профили. Повторите поиск.', 'Could not list profiles. Try again.'),
-        )
+        setMessage({ error: found?.error || scanFailed })
         return
       }
       setSources(found)
       choose(found.find((s) => s.id === selected) ?? found[0])
+    } catch {
+      setMessage({ error: scanFailed })
     } finally {
       setBusy(null)
     }
   }
-  async function run() {
+  async function prepare() {
     if (pending || !source || (!types.bookmarks && !types.history)) return
-    setBusy('browser')
+    setBusy('prepare')
     setMessage('')
     try {
-      const result: ImportResult | Failure | undefined = await call('importBrowser', {
+      const result: Prepared | Failure | undefined = await call('prepareImport', {
         profile: source.id,
         bookmarks: source.bookmarks && types.bookmarks,
         history: source.history && types.history,
       })
-      if (result) setMessage('error' in result ? result.error : result)
-      else setMessage(t('Не удалось выполнить импорт. Повторите попытку.', 'Import failed. Try again.'))
+      if (!result || 'error' in result) {
+        setMessage(result ?? failed)
+      } else if (!mounted.current) {
+        await call('cancelImport', { ticket: result.ticket })
+      } else {
+        ticket.current = result.ticket
+        setReview(result)
+      }
+    } catch {
+      setMessage(failed)
+    } finally {
+      setBusy(null)
+    }
+  }
+  function cancel() {
+    const id = ticket.current
+    if (!id) return
+    ticket.current = null
+    setReview(null)
+    void call('cancelImport', { ticket: id }).catch(() => {})
+    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }))
+  }
+  async function confirm(choices: Choices) {
+    const id = ticket.current
+    if (!id) return
+    ticket.current = null
+    setReview(null)
+    setBusy('browser')
+    try {
+      const result: ImportResult | Failure | undefined = await call('importBrowser', {
+        ticket: id,
+        ...choices,
+      })
+      setMessage(result ?? failed)
+    } catch {
+      setMessage(failed)
     } finally {
       setBusy(null)
     }
@@ -121,18 +311,20 @@ export function ImportPanel({ t, call, profile }: Props) {
     setBusy('html')
     setMessage('')
     try {
-      const count: number | undefined = await call('import')
+      const count: number | Failure | undefined = await call('import')
       if (typeof count === 'number') {
         const n = number(count)
         setMessage(count ? t('Добавлено закладок — ' + n + '.', 'Bookmarks added — ' + n + '.') : noNew)
-      }
+      } else if (count) setMessage(count)
+    } catch {
+      setMessage(failed)
     } finally {
       setBusy(null)
     }
   }
 
   return (
-    <section className="vp-group vp-import" aria-busy={pending}>
+    <section className="vp-group vp-import" aria-busy={busy !== null}>
       <h3>{t('Импорт из другого браузера', 'Import from another browser')}</h3>
       <div className="vp-box">
         <div className="vp-row">
@@ -176,7 +368,7 @@ export function ImportPanel({ t, call, profile }: Props) {
               >
                 {sources?.map((s) => (
                   <option value={s.id} key={s.id}>
-                    {s.browser === 'Яндекс Браузер' ? t(s.browser, 'Yandex Browser') : s.browser} · {s.name}
+                    {browserName(s.browser, t)} · {s.name}
                   </option>
                 ))}
               </select>
@@ -203,22 +395,25 @@ export function ImportPanel({ t, call, profile }: Props) {
             </div>
             <p>
               {t(
-                'Vela читает историю из временной копии и пропускает повторы. Пароли, cookies и открытые вкладки не переносятся.',
-                'Vela reads history from a temporary copy and skips duplicates. Passwords, cookies and open tabs are never imported.',
+                'Vela читает историю из временной копии и пропускает повторы.',
+                'Vela reads history from a temporary copy and skips duplicates.',
               )}
             </p>
             <div className="vp-actions">
               <button
                 type="button"
                 className="vp-primary vp-import-run"
+                ref={trigger}
                 disabled={pending || (!types.bookmarks && !types.history)}
-                onClick={run}
+                onClick={prepare}
               >
-                {busy === 'browser' ? spinner : <ArrowDownToLine size={15} />}
+                {busy === 'browser' || busy === 'prepare' ? spinner : <ArrowDownToLine size={15} />}
                 <span>
                   {busy === 'browser'
                     ? t('Импорт…', 'Importing…')
-                    : t('Импортировать в «' + profile + '»', 'Import into “' + profile + '”')}
+                    : busy === 'prepare'
+                      ? t('Подготовка…', 'Preparing…')
+                      : t('Импортировать в «' + profile + '»', 'Import into “' + profile + '”')}
                 </span>
               </button>
             </div>
@@ -240,11 +435,22 @@ export function ImportPanel({ t, call, profile }: Props) {
           </button>
         </div>
         {message && (
-          <div role="status" className="vp-row vp-message vp-import-result">
-            {typeof message === 'string' ? message : summary(message)}
+          <div ref={notice} className="vp-row vp-import-result" data-warning={warning}>
+            <NoticeIcon size={17} aria-hidden />
+            <div role="status" aria-atomic="true">
+              {typeof message === 'string' ? message : 'error' in message ? message.error : summary(message)}
+            </div>
+            <button
+              type="button"
+              aria-label={t('Закрыть уведомление', 'Dismiss notification')}
+              onClick={() => setMessage('')}
+            >
+              <X size={15} aria-hidden />
+            </button>
           </div>
         )}
       </div>
+      {review && <ImportReview t={t} review={review} cancel={cancel} confirm={confirm} />}
     </section>
   )
 }

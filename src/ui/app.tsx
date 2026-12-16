@@ -47,15 +47,18 @@ import {
   VolumeX,
   LoaderCircle,
   Globe2,
+  Info,
   Maximize,
   type LucideIcon,
 } from 'lucide-react'
-import type { State, Bookmark as Mark } from '../shared'
+import { tabAddress, type State, type Bookmark as Mark } from '../shared'
 import { Preferences } from './Settings'
+import { DownloadNotice } from './DownloadNotice'
+import { DownloadArrival } from './DownloadArrival'
 import { LibraryPanel } from './Library'
 import SiteIcon from './SiteIcon'
 import { Home, call, type Translate } from './Home'
-import { Editor, Palette, type Draft, type Command } from './Dialogs'
+import { Editor, Palette, TabBookmarks, type Draft, type Command } from './Dialogs'
 import { useSuggestions } from './Suggestions'
 import './app.css'
 function Button({
@@ -285,8 +288,10 @@ function Browser({ raw }: { raw: State }) {
   const [wallpaper, wall] = useState<string>(),
     [page, setPage] = useState(''),
     [draft, editDraft] = useState<Draft>(),
+    [saveTabs, markTabs] = useState(false),
     [palette, showPalette] = useState<false | 'commands' | 'tabs'>(false),
     [info, notify] = useState(''),
+    [dismissedLogin, dismissLogin] = useState(''),
     [article, read] = useState<{ text: string; title: string; byline: string }>(),
     [addr, setAddr] = useState(''),
     [find, showFind] = useState(false),
@@ -301,9 +306,15 @@ function Browser({ raw }: { raw: State }) {
     secure = web && tab.url.startsWith('https:') && !tab.loading
   const t: Translate = (ru, en) => (p.language === 'en' ? en : ru)
   const prefs = tab.internal === 'settings',
-    displayUrl = prefs ? 'vela://settings/' + (tab.section || 'appearance') : tab.url,
+    displayUrl = tabAddress(tab),
     library = !!page
-  const suggest = useSuggestions(s, t, navigate)
+  const googleLogin =
+    !s.privateMode && web && regular && new URL(tab.url).origin === 'https://accounts.google.com'
+  const showLogin = googleLogin && dismissedLogin !== tab.id && !article
+  useEffect(() => {
+    if (!googleLogin) dismissLogin('')
+  }, [googleLogin])
+  const suggest = useSuggestions(s, t, submitSearch)
   function go(name: string) {
     if (name.startsWith('settings/')) {
       reset()
@@ -315,7 +326,7 @@ function Browser({ raw }: { raw: State }) {
     input = useRef<HTMLInputElement>(null),
     finder = useRef<HTMLInputElement>(null)
   const fullPage = !!article,
-    modal = !!draft || !!palette
+    modal = !!draft || !!palette || saveTabs
   const existing = l.bookmarks.find((b) => b.url === tab.url)
   function edit(b?: Mark, where?: string) {
     notify('')
@@ -341,11 +352,18 @@ function Browser({ raw }: { raw: State }) {
       call('stopFind')
     }
   }
-  function navigate(url: string) {
+  function submitSearch(url: string, newTab = false) {
+    if (!newTab) return navigate(url, true)
     if (!url.trim()) return
     reset()
     input.current?.blur()
-    void call('navigate', url)
+    void call('open', url)
+  }
+  function navigate(url: string, fromSearch = false) {
+    if (!url.trim()) return
+    reset()
+    input.current?.blur()
+    void call(fromSearch ? 'navigateFromSearch' : 'navigate', url)
   }
   function toggle(name: string) {
     read(undefined)
@@ -356,7 +374,15 @@ function Browser({ raw }: { raw: State }) {
     if (web) requestFocus((n) => n + 1)
   }
   function act(name: string) {
+    if (document.querySelector('.vp-settings dialog[open]')) return
     if (name === 'escape') {
+      if (!modal && page === 'history' && document.activeElement !== input.current) {
+        const cancel = document.querySelector<HTMLButtonElement>('.vl-visit-tools .vl-dismiss')
+        if (cancel) {
+          cancel.click()
+          return
+        }
+      }
       if (
         document.activeElement?.getAttribute('aria-expanded') === 'true' &&
         document.activeElement.getAttribute('role') === 'combobox'
@@ -366,6 +392,7 @@ function Browser({ raw }: { raw: State }) {
       if (modal) {
         showPalette(false)
         editDraft(undefined)
+        markTabs(false)
       } else if (find) {
         showFind(false)
         call('stopFind')
@@ -379,6 +406,7 @@ function Browser({ raw }: { raw: State }) {
     if (name === 'focusAddress') {
       showPalette(false)
       editDraft(undefined)
+      markTabs(false)
       reset()
       const focus = () => {
         input.current?.focus({ preventScroll: true })
@@ -389,7 +417,7 @@ function Browser({ raw }: { raw: State }) {
       return
     }
     if (name === 'tabSearch' || name === 'palette') {
-      if (draft) return
+      if (draft || saveTabs) return
       suggest.dismiss()
       showPalette(name === 'tabSearch' ? 'tabs' : 'commands')
       return
@@ -397,6 +425,16 @@ function Browser({ raw }: { raw: State }) {
     if (modal) return
     if (fullPage && (name === 'back' || name === 'forward')) {
       if (name === 'back') reset()
+      return
+    }
+    if (name === 'bookmarkTabs') {
+      suggest.dismiss()
+      if (!s.tabs.some((tab) => /^https?:/.test(tab.url))) {
+        notify(t('Сначала откройте хотя бы один сайт.', 'Open a site first.'))
+        return
+      }
+      notify('')
+      markTabs(true)
       return
     }
     if (name === 'bookmark') {
@@ -438,7 +476,7 @@ function Browser({ raw }: { raw: State }) {
       toggle(name)
     } else if (name.startsWith('tab/')) {
       reset()
-      call('select', name.slice(4))
+      call('duplicate', name.slice(4))
     } else {
       reset()
       call(name)
@@ -467,6 +505,7 @@ function Browser({ raw }: { raw: State }) {
     read(undefined)
     showPalette(false)
     editDraft(undefined)
+    markTabs(false)
     showFind(false)
     setTerm('')
     if (input.current === document.activeElement) input.current?.select()
@@ -505,7 +544,19 @@ function Browser({ raw }: { raw: State }) {
       observer.disconnect()
       window.removeEventListener('resize', measure)
     }
-  }, [web, modal, fullPage, s.active, find, page, info, p.sidebar, suggest.height, p.showBookmarksBar])
+  }, [
+    web,
+    modal,
+    fullPage,
+    showLogin,
+    s.active,
+    find,
+    page,
+    info,
+    p.sidebar,
+    suggest.height,
+    p.showBookmarksBar,
+  ])
   // React may defer closing an overlay until after the next animation frame.
   // Send focus only after the native page has been made visible again.
   useLayoutEffect(() => {
@@ -534,6 +585,8 @@ function Browser({ raw }: { raw: State }) {
     ['settings/extra', t('Расширения и AI', 'Extensions and AI')],
     ['fullscreen', t('Полный экран', 'Full screen'), 'F11'],
   ]
+  if (s.tabs.some((tab) => /^https?:/.test(tab.url)))
+    commands.push(['bookmarkTabs', t('Сохранить вкладки в папку', 'Bookmark all tabs'), 'Ctrl Shift D'])
   if (web && regular)
     commands.unshift(
       ['bookmark', t('Сохранить закладку', 'Bookmark page'), 'Ctrl D'],
@@ -552,18 +605,9 @@ function Browser({ raw }: { raw: State }) {
     )
   if (palette === 'tabs') commands.length = 0
   if (palette)
-    s.tabs.forEach((b) =>
-      commands.push([
-        'tab/' + b.id,
-        b.title,
-        b.id === s.active
-          ? t('Активна', 'Active')
-          : b.sleeping
-            ? t('Выгружена', 'Sleeping')
-            : t('Вкладка', 'Tab'),
-        b,
-      ]),
-    )
+    s.tabs
+      .filter((b) => !b.url || /^https?:/.test(b.url))
+      .forEach((b) => commands.push(['tab/' + b.id, b.title, t('Открыть копию', 'Open copy'), b]))
   const railItem = (name: string, icon: LucideIcon, tip: string) => (
     <Button title={tip} icon={icon} active={name === page} click={() => act(name)} />
   )
@@ -617,7 +661,7 @@ function Browser({ raw }: { raw: State }) {
           className="omnibox"
           onSubmit={(e) => {
             e.preventDefault()
-            navigate(addr)
+            submitSearch(addr)
           }}
         >
           <Button
@@ -708,7 +752,18 @@ function Browser({ raw }: { raw: State }) {
           icon={Download}
           extra={l.downloads.some((d) => d.state === 'progressing') ? 'progress' : ''}
           click={() => act('downloads')}
-        />
+        >
+          <DownloadArrival reduced={p.reducedMotion} />
+        </Button>
+        {p.downloadNotifications && (
+          <DownloadNotice
+            t={t}
+            open={() => {
+              reset()
+              setPage('downloads')
+            }}
+          />
+        )}
         <i />
         <Button
           title={s.privateMode ? t('Параметры приватности', 'Privacy settings') : s.profile.name}
@@ -764,8 +819,9 @@ function Browser({ raw }: { raw: State }) {
             ))}
         </nav>
       )}
-      {info && !draft && (
+      {info && !draft && !saveTabs && (
         <div className="feedback" role="status">
+          <Info size={16} aria-hidden />
           <span>{info}</span>
           <Button title={t('Закрыть', 'Close')} icon={X} click={() => notify('')} />
         </div>
@@ -837,10 +893,36 @@ function Browser({ raw }: { raw: State }) {
         )}
         {prefs ? (
           <div className="settings-slot">
-            <Preferences state={s} section={tab.section || 'appearance'} t={t} go={go} call={call} />
+            <Preferences
+              key={tab.id}
+              state={s}
+              section={tab.section || 'appearance'}
+              t={t}
+              go={go}
+              call={call}
+            />
           </div>
         ) : (
           <main className="content">
+            {showLogin && (
+              <div className="google-login" role="note">
+                <SiteIcon url="https://google.com/" size={16} />
+                <span>
+                  {t(
+                    'Если Google отклонит вход, откройте аккаунт отдельно. Вход останется в другом браузере.',
+                    'If Google blocks sign-in, open your account separately. You’ll stay signed in only in that browser.',
+                  )}
+                </span>
+                <button onClick={() => void call('googleAccount')}>
+                  {t('Открыть в браузере по умолчанию', 'Open in default browser')}
+                </button>
+                <Button
+                  title={t('Скрыть подсказку', 'Dismiss tip')}
+                  icon={X}
+                  click={() => dismissLogin(tab.id)}
+                />
+              </div>
+            )}
             {find && web && (
               <form
                 className="find"
@@ -885,7 +967,15 @@ function Browser({ raw }: { raw: State }) {
                 </article>
               </div>
             ) : !tab.url ? (
-              <Home key={tab.id} state={s} t={t} edit={edit} go={go} navigate={navigate} />
+              <Home
+                key={tab.id}
+                state={s}
+                t={t}
+                edit={edit}
+                go={go}
+                navigate={navigate}
+                submitSearch={submitSearch}
+              />
             ) : tab.error ? (
               <div className="page-error">
                 <TriangleAlert size={32} />
@@ -912,6 +1002,24 @@ function Browser({ raw }: { raw: State }) {
           </aside>
         )}
       </div>
+      {saveTabs && (
+        <TabBookmarks
+          state={s}
+          t={t}
+          error={info}
+          close={(count) => {
+            markTabs(false)
+            notify(
+              count === undefined
+                ? ''
+                : count === 0
+                  ? t('Все адреса уже в закладках.', 'All sites are already bookmarked.')
+                  : t('Добавлено закладок — ', 'Bookmarks added — ') + count,
+            )
+            restorePageFocus()
+          }}
+        />
+      )}
       {draft && (
         <Editor
           draft={draft}
@@ -937,6 +1045,12 @@ function Browser({ raw }: { raw: State }) {
           }}
           run={(name) => {
             showPalette(false)
+            if (name.startsWith('settings/')) {
+              reset()
+              setPage('')
+              void call('open', 'vela://' + name)
+              return
+            }
             requestAnimationFrame(() => handler.current(name))
           }}
         />

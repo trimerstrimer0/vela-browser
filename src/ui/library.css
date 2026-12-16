@@ -221,6 +221,7 @@
     flex: 1;
   }
   & .vl-info > span,
+  & .vl-info > .vl-file-name,
   & .vl-info > small,
   & .vl-info > time {
     text-overflow: ellipsis;
@@ -229,7 +230,8 @@
     text-align: left;
     unicode-bidi: plaintext;
   }
-  & .vl-info > span {
+  & .vl-info > span,
+  & .vl-info > .vl-file-name {
     font-weight: 500;
     font-size: 12.5px;
   }
@@ -275,6 +277,17 @@
   }
   & .vl-transfer .vl-info {
     margin-right: 5px;
+  }
+  & .vl-file-name {
+    display: block;
+    align-self: flex-start;
+    max-width: 100%;
+    border-radius: 3px;
+    color: color-mix(in srgb, var(--accent) 58%, var(--text));
+  }
+  & .vl-file-name:not(:disabled):hover {
+    background: transparent;
+    text-decoration: underline;
   }
   & .vl-transfer progress {
     display: block;
@@ -489,4 +502,114 @@
   .vela-library .vl-markers {
     display: none;
   }
+}
+.vela-library .vl-visits {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  outline: 0;
+}
+.vela-library .vl-visit-tools {
+  gap: 8px;
+  padding-bottom: 9px;
+}
+.vela-library .vl-visit-tools .vl-search {
+  flex: none;
+}
+.vela-library .vl-select-visits,
+.vela-library .vl-host,
+.vela-library .vl-completed {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  font-size: 12px;
+  color: var(--icons);
+}
+.vela-library .vl-host {
+  border-radius: 7px;
+  background: var(--tint);
+  padding: 3px 5px 3px 10px;
+  gap: 8px;
+  color: var(--text);
+}
+.vela-library .vl-host bdi {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+}
+.vela-library .vl-completed > svg {
+  color: color-mix(in srgb, var(--accent) 68%, var(--text));
+}
+.vela-library .vl-completed button {
+  margin-left: auto;
+}
+.vela-library .vl-visits input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+.vela-library .vl-visits input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.vela-library .vl-visits label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+.vela-library .vl-select-visits label {
+  flex: 1;
+  padding-left: 4px;
+  min-height: 28px;
+}
+.vela-library .vl-select-visits label:has(:checked, :indeterminate) {
+  color: var(--text);
+  font-weight: 550;
+}
+.vela-library .vl-visits .vl-shortcut {
+  color: var(--muted);
+  font-size: 11px;
+}
+.vela-library .vl-visits .vl-remove-visits {
+  padding: 5px 8px;
+  gap: 5px;
+  background: color-mix(in srgb, var(--vl-danger) 10%, transparent);
+  color: var(--vl-danger);
+  font-weight: 550;
+}
+.vela-library .vl-select-visits .vl-dismiss,
+.vela-library .vl-host button,
+.vela-library .vl-completed button {
+  width: 24px;
+  height: 24px;
+}
+.vela-library .vl-visits .vl-row:has(.vl-visit-check input:checked) {
+  background: var(--tint);
+}
+.vela-library .vl-visits .vl-row:has(.vl-visit-check input:checked):hover {
+  background: color-mix(in srgb, var(--accent) 21%, var(--bar));
+}
+.vela-library .vl-visits h3 {
+  padding-left: 10px;
+  margin-left: 0;
+}
+.vela-library .vl-visits .vl-visit-check {
+  align-self: stretch;
+  padding: 0 5px 0 10px;
+}
+.vela-library .vl-visits .vl-main {
+  padding-left: 5px;
+  gap: 8px;
+}
+.vela-library .vl-visits .vl-rowtools {
+  flex: none;
+}
+.vela-library .vl-visits .vl-icon {
+  width: 25px;
 }

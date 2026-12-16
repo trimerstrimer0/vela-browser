@@ -17,6 +17,7 @@ const BROWSERS: &[(&str, &str, &str)] = &[
 ];
 const BOOKMARK_FILES: [&str; 2] = ["Bookmarks", "AccountBookmarks"];
 const MAX_JSON: u64 = 32 * 1024 * 1024;
+const MAX_PREFERENCES: u64 = 8 * 1024 * 1024;
 const WINDOWS_EPOCH_US: i64 = 11_644_473_600_000_000;
 const INVALID: &str = "Профиль не найден или изменился. Обновите список профилей.";
 const BAD_BOOKMARKS: &str = "Не удалось прочитать формат закладок исходного браузера.";
@@ -117,6 +118,7 @@ struct Source {
     id: String,
     browser: &'static str,
     name: String,
+    preferences: PathBuf,
     bookmarks: Vec<PathBuf>,
     history: Option<PathBuf>,
 }
@@ -214,6 +216,7 @@ fn sources(root: &Path, selected: Option<&str>) -> Result<Vec<Source>, String> {
                         id: format!("{key}:{suffix}"),
                         browser,
                         name,
+                        preferences: dir.join("Preferences"),
                         bookmarks,
                         history,
                     },
@@ -231,15 +234,54 @@ fn sources(root: &Path, selected: Option<&str>) -> Result<Vec<Source>, String> {
     Ok(found)
 }
 
+// Only expose the regular-window preference. Skip every other key while parsing.
+#[derive(Deserialize)]
+struct Preferences {
+    profile: ProfilePreferences,
+}
+#[derive(Deserialize)]
+struct ProfilePreferences {
+    #[serde(default, deserialize_with = "present_mode")]
+    cookie_controls_mode: Option<u8>,
+    block_third_party_cookies: Option<bool>,
+}
+
+// Only an absent mode permits the legacy fallback. Explicit null is invalid.
+fn present_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    u8::deserialize(d).map(Some)
+}
+
+fn third_party_preference(path: &Path) -> Option<bool> {
+    let file = open_source(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_PREFERENCES {
+        return None;
+    }
+    let mut input = BufReader::new(file.take(MAX_PREFERENCES + 1));
+    let prefs: Preferences = serde_json::from_reader(&mut input).ok()?;
+    if input.get_ref().limit() == 0 {
+        return None; // The file grew past the limit after the metadata check.
+    }
+    match prefs.profile.cookie_controls_mode {
+        Some(1) => Some(true),
+        Some(0 | 2) => Some(false), // Mode 2 blocks only in private windows.
+        Some(_) => None,
+        None => prefs.profile.block_third_party_cookies,
+    }
+}
+
 pub fn profiles(root: &Path) -> Result<Value, String> {
     Ok(Value::Array(
         sources(root, None)?
             .into_iter()
             .map(|s| {
-                json!({
+                let mut result = json!({
                     "id": s.id, "browser": s.browser, "name": s.name,
                     "bookmarks": !s.bookmarks.is_empty(), "history": s.history.is_some(),
-                })
+                });
+                if let Some(block) = third_party_preference(&s.preferences) {
+                    result["blockThirdParty"] = Value::Bool(block);
+                }
+                result
             })
             .collect(),
     ))
@@ -783,6 +825,65 @@ mod tests {
             INVALID
         );
         assert!(import(root, &dest, "chrome:12", false, false).is_err());
+    }
+    #[test]
+    fn reports_only_the_regular_window_third_party_preference() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = profile(root, 0, "Default");
+        bookmarks(&dir);
+        let path = dir.join("Preferences");
+        let base = profiles(root).unwrap();
+        assert!(base[0].get("blockThirdParty").is_none());
+        for (profile, expected) in [
+            (json!({"cookie_controls_mode": 0}), false),
+            (
+                json!({"cookie_controls_mode": 1, "block_third_party_cookies": false}),
+                true,
+            ),
+            (
+                json!({"cookie_controls_mode": 2, "block_third_party_cookies": true}),
+                false,
+            ),
+            (json!({"block_third_party_cookies": true}), true),
+            (json!({"block_third_party_cookies": false}), false),
+        ] {
+            let input = json!({"profile": profile, "unrelated": {"ignored": [1, 2, 3]}});
+            fs::write(&path, input.to_string()).unwrap();
+            let mut result = base.clone();
+            result[0]["blockThirdParty"] = json!(expected);
+            assert_eq!(profiles(root).unwrap(), result);
+        }
+    }
+    #[test]
+    fn unavailable_or_invalid_preferences_leave_profile_discovery_unchanged() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = profile(root, 1, "Profile 5");
+        bookmarks(&dir);
+        let path = dir.join("Preferences");
+        let base = profiles(root).unwrap();
+        assert_eq!(base[0]["id"], "yandex:5");
+        for input in [
+            "{",
+            "{}",
+            r#"{"profile":{}}"#,
+            r#"{"profile":{"cookie_controls_mode":9,"block_third_party_cookies":true}}"#,
+            r#"{"profile":{"cookie_controls_mode":null,"block_third_party_cookies":false}}"#,
+            r#"{"profile":{"cookie_controls_mode":"1"}}"#,
+            r#"{"profile":{"block_third_party_cookies":1}}"#,
+            r#"{"profile":{"cookie_controls_mode":1}} trailing"#,
+        ] {
+            fs::write(&path, input).unwrap();
+            assert_eq!(profiles(root).unwrap(), base);
+        }
+        let mut large = br#"{"profile":{"cookie_controls_mode":1}}"#.to_vec();
+        large.resize(MAX_PREFERENCES as usize + 1, b' ');
+        fs::write(&path, large).unwrap();
+        assert_eq!(profiles(root).unwrap(), base);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(profiles(root).unwrap(), base);
     }
     #[test]
     fn nested_folders_and_timestamped_visits_are_atomic_and_repeatable() {

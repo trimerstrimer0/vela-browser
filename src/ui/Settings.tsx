@@ -72,15 +72,15 @@ const topics: Record<string, [string, string]> = {
     'Ads, trackers, cookies, compatibility mode, exceptions and clearing data on exit',
   ],
   security: [
-    'HTTPS, разрешения, камера, микрофон и уведомления',
-    'HTTPS, permissions, camera, microphone and notifications',
+    'HTTPS, ключи доступа, Google, Windows Hello, WebAuthn, разрешения, камера, микрофон и уведомления',
+    'HTTPS, passkeys, Google, Windows Hello, WebAuthn, permissions, camera, microphone and notifications',
   ],
-  downloads: ['Папка, путь и сохранение файлов', 'Folder, path and saving files'],
+  downloads: ['Папка, уведомления и сохранение файлов', 'Folder, notifications and saving files'],
   keys: ['Команды и сочетания клавиш', 'Commands and key bindings'],
   language: ['Язык интерфейса и перевод страниц', 'Interface language and translation'],
   profiles: [
-    'Импорт закладок и истории из Chrome, Яндекса и других браузеров',
-    'Import bookmarks and history from Chrome, Yandex and other browsers',
+    'Аккаунт Google, импорт из Chrome и Яндекса, закладки, история, пароли и настройки cookies',
+    'Google account, Chrome and Yandex import, bookmarks, history, passwords and cookie preferences',
   ],
   storage: [
     'Удаление истории, данных сайтов, cookies и кэша',
@@ -109,6 +109,7 @@ const bindings = [
   ['Новое окно', 'New window', 'Ctrl N'],
   ['Окно инкогнито', 'Private window', 'Ctrl Shift P'],
   ['Адресная строка', 'Address bar', 'Ctrl L'],
+  ['Открыть адрес в новой вкладке', 'Open address in a new tab', 'Alt Enter'],
   ['Адресная строка', 'Address bar', 'Alt D'],
   ['Адресная строка', 'Address bar', 'F6'],
   ['Открыть файл', 'Open file', 'Ctrl O'],
@@ -118,6 +119,9 @@ const bindings = [
   ['Предыдущая вкладка', 'Previous tab', 'Ctrl Shift Tab'],
   ['Поиск на странице', 'Find on page', 'Ctrl F'],
   ['Добавить закладку', 'Add bookmark', 'Ctrl D'],
+  ['Сохранить вкладки в папку', 'Bookmark all tabs', 'Ctrl Shift D'],
+  ['Выбрать все показанные посещения', 'Select displayed visits', 'Ctrl A'],
+  ['Удалить выбранные посещения', 'Delete selected visits', 'Delete'],
   ['Закладки', 'Bookmarks', 'Ctrl Shift B'],
   ['История', 'History', 'Ctrl H'],
   ['Загрузки', 'Downloads', 'Ctrl J'],
@@ -199,9 +203,10 @@ export function Preferences({ state, section, go, call, t }: Props) {
         const words = [ru, en, ...topics[id]].join(' ').toLowerCase()
         return terms.every((term) => words.includes(term))
       })
-  const selectSection = (id: string) => {
+  const selectSection = (id: string, fromSearch = false) => {
     search('')
-    go('settings/' + id)
+    if (fromSearch) void call('settingsSearch', id)
+    else go('settings/' + id)
   }
   const [aliases, setAliases] = useState(p.shortcuts)
   const [model, setModel] = useState(p.model)
@@ -632,8 +637,8 @@ export function Preferences({ state, section, go, call, t }: Props) {
                     [20, '20'],
                   ],
                   t(
-                    'При превышении лимита Vela начнёт выгружать вкладки, которые не использовались хотя бы 20 секунд.',
-                    'Above this target, Vela starts unloading tabs inactive for at least 20 seconds.',
+                    'Сверх лимита фоновые ссылки из меню ждут выбора. Неактивные страницы обычно выгружаются через 5–20 секунд. При массовом открытии старые вкладки могут выгрузиться сразу.',
+                    'At the limit, background links from the menu wait until selected. Excess idle tabs can sleep after 5–20 seconds, or immediately when many tabs open at once.',
                   ),
                 )}
               <Row
@@ -757,6 +762,14 @@ export function Preferences({ state, section, go, call, t }: Props) {
                   'Use a secure connection for typed addresses.',
                 ),
               )}
+              {flag(
+                'allowPasskeys',
+                t('Разрешить сайтам использовать ключи доступа', 'Allow sites to use passkeys'),
+                t(
+                  'По умолчанию Vela блокирует запросы ключей доступа, в том числе через Windows Hello. Если сайт требует ключ для входа, включите эту настройку и обновите страницу.',
+                  'Vela blocks passkey requests by default, including Windows Hello prompts. If a site requires a passkey, turn this on and reload the page.',
+                ),
+              )}
               {select(
                 'permissions',
                 t('Новые запросы разрешений', 'New permission requests'),
@@ -833,6 +846,14 @@ export function Preferences({ state, section, go, call, t }: Props) {
               </button>
             </Row>
             {flag(
+              'downloadNotifications',
+              t('Уведомления о загрузках', 'Download notifications'),
+              t(
+                'Показывать в Vela, когда файл скачан или загрузка прервана.',
+                'Show a notice in Vela when a download finishes or is interrupted.',
+              ),
+            )}
+            {flag(
               'askDownloadLocation',
               t('Спрашивать, куда сохранить файл', 'Ask where to save files'),
               t(
@@ -897,20 +918,22 @@ export function Preferences({ state, section, go, call, t }: Props) {
             <Group title={t('Вход на сайты', 'Sign in on the web')}>
               <div className="vp-row">
                 <div className="vp-actions vp-accounts">
-                  {[
-                    [
-                      t('Аккаунт Google', 'Google Account'),
-                      'https://myaccount.google.com/',
-                      'https://google.com/',
-                    ],
-                    [t('Яндекс ID', 'Yandex ID'), 'https://id.yandex.ru/', 'https://ya.ru/'],
-                  ].map(([label, url, icon]) => (
-                    <button className="vp-btn" key={url} title={url} onClick={() => call('open', url)}>
-                      <SiteIcon url={icon} size={17} />
-                      {label}
-                      <ArrowUpRight size={15} />
-                    </button>
-                  ))}
+                  <button className="vp-btn" onClick={() => void call('googleAccount')}>
+                    <SiteIcon url="https://google.com/" size={17} />
+                    {t('Аккаунт Google', 'Google Account')}
+                    <ArrowUpRight size={15} />
+                  </button>
+                  <button className="vp-btn" onClick={() => void call('open', 'https://id.yandex.ru/')}>
+                    <SiteIcon url="https://ya.ru/" size={17} />
+                    {t('Яндекс ID', 'Yandex ID')}
+                    <ArrowUpRight size={15} />
+                  </button>
+                  <p>
+                    {t(
+                      'Google откроется в браузере по умолчанию. Этот вход действует только там. Яндекс ID откроется в новой вкладке Vela.',
+                      'Google opens in your default browser. Sign-in stays there. Yandex ID opens in a new Vela tab.',
+                    )}
+                  </p>
                 </div>
               </div>
             </Group>
@@ -1335,7 +1358,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') search('')
-                if (e.key === 'Enter' && results.length) selectSection(results[0][0])
+                if (e.key === 'Enter' && results.length) selectSection(results[0][0], true)
               }}
             />
             {!query && <kbd>Ctrl F</kbd>}
@@ -1345,7 +1368,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
               <h1>{t('Результаты поиска', 'Search results')}</h1>
               <Group>
                 {results.map(([id, Icon, ru, en]) => (
-                  <button className="vp-result" key={id} onClick={() => selectSection(id)}>
+                  <button className="vp-result" key={id} onClick={() => selectSection(id, true)}>
                     <Icon size={17} />
                     <span>
                       {t(ru, en)}

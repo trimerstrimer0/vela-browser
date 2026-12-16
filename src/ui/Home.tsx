@@ -15,15 +15,17 @@ export function Home({
   go,
   edit,
   navigate,
+  submitSearch,
 }: {
   state: State
   t: Translate
   go: (s: string) => void
   edit: (b?: Bookmark, where?: string) => void
   navigate: (v: string) => void
+  submitSearch: (v: string, newTab?: boolean) => void
 }) {
   const { settings: p, library: l } = state
-  const suggest = useSuggestions(state, t, navigate)
+  const suggest = useSuggestions(state, t, submitSearch)
   const [date, set] = useState(() => new Date())
   useEffect(() => {
     if (!p.showClock && !p.showDate) return
@@ -100,7 +102,7 @@ export function Home({
               onSubmit={(e) => {
                 e.preventDefault()
                 suggest.dismiss()
-                navigate(String(new FormData(e.currentTarget).get('q')))
+                submitSearch(String(new FormData(e.currentTarget).get('q')))
               }}
             >
               <button

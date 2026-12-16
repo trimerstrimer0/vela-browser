@@ -11,6 +11,7 @@ import {
   CircleX,
   Clock3,
   Download as DownloadIcon,
+  ExternalLink,
   File,
   FileSearch,
   Folder,
@@ -19,6 +20,7 @@ import {
   FolderX,
   History,
   LoaderCircle,
+  ListFilter,
   NotebookPen,
   Pencil,
   Pin,
@@ -33,7 +35,9 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import type { Bookmark, Download, State, Visit } from '../shared'
+import { downloadTarget } from '../download-types'
 import SiteIcon from './SiteIcon'
+import { selectVisits, visitRange } from './visit-selection'
 import './library.css'
 
 type Props = {
@@ -107,15 +111,27 @@ function Filter({
     </div>
   )
 }
-function Confirm({ text, yes, cancel, t }: { text: string; yes: () => void; cancel: () => void; t: T }) {
+function Confirm({
+  text,
+  yes,
+  cancel,
+  t,
+  busy,
+}: {
+  text: string
+  yes: () => void
+  cancel: () => void
+  t: T
+  busy?: boolean
+}) {
   return (
     <div className="vl-confirm" role="alert">
       <span>{text}</span>
       <div className="vl-actions">
-        <button type="button" onClick={cancel}>
+        <button type="button" className="vl-dismiss" disabled={busy} onClick={cancel}>
           {t('Отмена', 'Cancel')}
         </button>
-        <button type="button" className="vl-delete" onClick={yes}>
+        <button type="button" className="vl-delete" disabled={busy} onClick={yes}>
           {t('Удалить', 'Delete')}
         </button>
       </div>
@@ -126,12 +142,20 @@ function SiteRow({
   title,
   url,
   second,
+  leading,
   go,
   call,
   children,
-}: Pick<Props, 'go' | 'call'> & { title: string; url: string; second?: ReactNode; children?: ReactNode }) {
+}: Pick<Props, 'go' | 'call'> & {
+  title: string
+  url: string
+  second?: ReactNode
+  leading?: ReactNode
+  children?: ReactNode
+}) {
   return (
     <div className="vl-row">
+      {leading}
       <button
         type="button"
         onClick={async () => {
@@ -157,7 +181,7 @@ function Bookmarks({ state, call, go, t, edit }: Props) {
   const [creating, create] = useState(false)
   const [name, setName] = useState('')
   const [status, setStatus] = useState('')
-  const [remove, setRemove] = useState<number | 'folder' | null>(null)
+  const [remove, setRemove] = useState<number | 'folder' | 'openFolder' | null>(null)
   const [count, setCount] = useState(80)
   const folder = selected.startsWith('folder:') ? selected.slice(7) : ''
   const chosen = folder && !folders.includes(folder) ? 'all' : selected
@@ -256,6 +280,36 @@ function Bookmarks({ state, call, go, t, edit }: Props) {
             />
             <Tool icon={X} title={t('Отмена', 'Cancel')} onClick={clear} />
           </form>
+        )}
+        {folder && chosen !== 'all' && !q && matches.length > 0 && !creating && !remove && (
+          <button type="button" className="vl-more vl-open-folder" onClick={() => setRemove('openFolder')}>
+            {t('Открыть все', 'Open all')} ({matches.length})
+          </button>
+        )}
+        {remove === 'openFolder' && folder && chosen !== 'all' && !q && matches.length > 0 && (
+          <div className="vl-confirm" role="group">
+            <span>
+              {t(
+                'Открыть вкладки (' + matches.length + ')? Сразу загрузится только первая.',
+                'Open tabs (' + matches.length + ')? Only the first will load now.',
+              )}
+            </span>
+            <div className="vl-actions">
+              <button type="button" className="vl-dismiss" onClick={() => setRemove(null)}>
+                {t('Отмена', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="vl-primary"
+                onClick={async () => {
+                  setRemove(null)
+                  if (await call('openFolder', folder)) go('')
+                }}
+              >
+                {t('Открыть', 'Open')}
+              </button>
+            </div>
+          </div>
         )}
         {remove === 'folder' && folder && chosen !== 'all' && (
           <Confirm
@@ -378,32 +432,84 @@ function Bookmarks({ state, call, go, t, edit }: Props) {
 
 function Visits({ state, call, go, t }: Props) {
   const [query, setQuery] = useState('')
+  const [host, setHost] = useState('')
   const [results, setResults] = useState<Visit[]>([])
   const [loading, setLoading] = useState(false)
+  const [selected, select] = useState(new Set<number>())
+  const [confirm, review] = useState<number[]>()
+  const [busy, setBusy] = useState(false)
+  const [message, report] = useState('')
+  const [revision, refresh] = useState(0)
+  const anchor = useRef<number | undefined>(undefined)
+  const panel = useRef<HTMLDivElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
   const search = useRef(call)
   search.current = call
   const recent = state.library.history
   const change = recent.length + '/' + (recent[0]?.id ?? 0) + '/' + (recent.at(-1)?.id ?? 0)
   const q = query.trim()
+  const list = host || q ? results : recent
+  const visible = list.map((v) => v.id)
+  const chosen = visible.filter((id) => selected.has(id))
+  const all = chosen.length === visible.length && !!visible.length
+  const locked = busy || loading || !!confirm
+  const reset = () => {
+    select(new Set())
+    anchor.current = undefined
+    review(undefined)
+    report('')
+  }
+  const filter = (text: string, site = '') => {
+    if (busy) return
+    reset()
+    setHost(site)
+    setQuery(text)
+    if (site !== host || text.trim() !== q) {
+      setResults([])
+      setLoading(!!site || !!text.trim())
+    }
+    listRef.current?.scrollTo(0, 0)
+  }
   useEffect(() => {
-    if (!q || state.privateMode) {
+    panel.current?.focus({ preventScroll: true })
+    return window.vela.listen((key) => {
+      if (key === 'historyChanged') {
+        refresh((n) => n + 1)
+        reset()
+      }
+    })
+  }, [])
+  useEffect(() => {
+    if ((!q && !host) || state.privateMode) {
       setLoading(false)
       return
     }
     setLoading(true)
     let current = true
-    const timer = setTimeout(async () => {
-      const found = await search.current('history', q)
-      if (current) {
-        setResults(Array.isArray(found) ? found : [])
-        setLoading(false)
-      }
-    }, 150)
+    const timer = setTimeout(
+      async () => {
+        const found = await search
+          .current(host ? 'historyForHost' : 'history', host || q)
+          .catch(() => undefined)
+        if (current) {
+          setResults(Array.isArray(found) ? found : [])
+          setLoading(false)
+        }
+      },
+      host ? 0 : 150,
+    )
     return () => {
       current = false
       clearTimeout(timer)
     }
-  }, [q, change, state.privateMode])
+  }, [q, host, change, revision, state.privateMode])
+  useEffect(() => {
+    const ids = new Set(list.map((v) => v.id))
+    select((prev) =>
+      [...prev].every((id) => ids.has(id)) ? prev : new Set([...prev].filter((id) => ids.has(id))),
+    )
+    review((prev) => (prev?.some((id) => !ids.has(id)) ? undefined : prev))
+  }, [list])
   if (state.privateMode)
     return (
       <Hint icon={History} title={t('История отключена', 'History is off')}>
@@ -413,32 +519,158 @@ function Visits({ state, call, go, t }: Props) {
         )}
       </Hint>
     )
-  const list = q ? results : recent
+  function check(ids: number[], checked: boolean) {
+    if (locked) return
+    report('')
+    select((prev) => selectVisits(prev, ids, checked))
+  }
+  async function remove(ids: number[]) {
+    if (busy || !ids.length) return
+    setBusy(true)
+    try {
+      const count = await call('forgetMany', ids)
+      if (typeof count !== 'number') return
+      const removed = new Set(ids)
+      setResults((prev) => prev.filter((r) => !removed.has(r.id)))
+      reset()
+      report(t('Удалено записей — ', 'Visits removed — ') + count)
+      panel.current?.focus({ preventScroll: true })
+    } finally {
+      setBusy(false)
+      review(undefined)
+    }
+  }
   const locale = t('ru-RU', 'en-US')
   const date = new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'long', year: 'numeric' })
   const time = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
   const now = new Date(),
     yesterday = new Date(now)
   yesterday.setDate(yesterday.getDate() - 1)
-  const label = (stamp: number) => {
-    const day = date.format(stamp)
-    return day === date.format(now)
-      ? t('Сегодня', 'Today')
-      : day === date.format(yesterday)
-        ? t('Вчера', 'Yesterday')
-        : day
+  const today = date.format(now),
+    prior = date.format(yesterday)
+  const groups = new Map<string, Visit[]>()
+  for (const v of list) {
+    const day = date.format(v.time)
+    if (!groups.has(day)) groups.set(day, [])
+    groups.get(day)!.push(v)
   }
+  const label = (day: string) =>
+    day === today ? t('Сегодня', 'Today') : day === prior ? t('Вчера', 'Yesterday') : day
   return (
-    <>
-      <div className="vl-tools">
-        <Filter
-          value={query}
-          onChange={setQuery}
-          placeholder={t('Поиск в истории', 'Search history')}
-          t={t}
-        />
+    <div
+      ref={panel}
+      className="vl-visits"
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (
+          locked ||
+          e.nativeEvent.isComposing ||
+          (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox')
+        )
+          return
+        if ((e.ctrlKey || e.metaKey) && e.code === 'KeyA' && visible.length) {
+          e.preventDefault()
+          anchor.current = undefined
+          check(visible, true)
+        } else if (e.key === 'Delete' && chosen.length && !e.shiftKey && !e.ctrlKey) {
+          e.preventDefault()
+          review(chosen)
+        }
+      }}
+    >
+      <div className="vl-tools vl-visit-tools">
+        {host ? (
+          <div className="vl-host">
+            <ListFilter size={15} />
+            <bdi title={host}>{host}</bdi>
+            <button
+              className={chosen.length ? '' : 'vl-dismiss'}
+              disabled={busy}
+              aria-label={t('Сбросить фильтр', 'Reset filter')}
+              onClick={() => filter(query)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        ) : (
+          <Filter
+            value={query}
+            onChange={filter}
+            placeholder={t('Поиск в истории', 'Search history')}
+            t={t}
+          />
+        )}
+        {confirm ? (
+          <Confirm
+            text={
+              t('Удалить записи из истории? Выбрано — ', 'Delete selected visits? Total — ') + confirm.length
+            }
+            yes={() => void remove(confirm)}
+            cancel={() => review(undefined)}
+            busy={busy}
+            t={t}
+          />
+        ) : (
+          !loading &&
+          !!visible.length && (
+            <div className="vl-select-visits">
+              <label title={t('Выбрать все показанные записи (Ctrl+A)', 'Select all shown visits (Ctrl+A)')}>
+                <input
+                  type="checkbox"
+                  aria-label={t('Выбрать все показанные', 'Select all shown')}
+                  checked={all}
+                  disabled={busy}
+                  ref={(el) => {
+                    if (el) el.indeterminate = !!chosen.length && !all
+                  }}
+                  onChange={(e) => {
+                    anchor.current = undefined
+                    check(visible, e.target.checked)
+                  }}
+                />
+                <span aria-live="polite">
+                  {chosen.length
+                    ? t('Выбрано — ', 'Selected — ') + chosen.length
+                    : t('Выбрать все', 'Select all')}
+                </span>
+              </label>
+              {chosen.length ? (
+                <>
+                  <button
+                    type="button"
+                    className="vl-remove-visits"
+                    disabled={busy}
+                    onClick={() => review(chosen)}
+                  >
+                    <Trash2 size={14} />
+                    {t('Удалить', 'Delete')}
+                  </button>
+                  <button
+                    className="vl-dismiss"
+                    aria-label={t('Снять выделение', 'Clear selection')}
+                    title={t('Снять выделение (Esc)', 'Clear selection (Esc)')}
+                    onClick={reset}
+                  >
+                    <X size={15} />
+                  </button>
+                </>
+              ) : (
+                <span className="vl-shortcut">{t('Shift для диапазона', 'Shift for range')}</span>
+              )}
+            </div>
+          )
+        )}
+        {message && (
+          <div className="vl-completed" role="status">
+            <Check size={15} />
+            {message}
+            <button aria-label={t('Скрыть', 'Dismiss')} onClick={() => report('')}>
+              <X size={14} />
+            </button>
+          </div>
+        )}
       </div>
-      <div className="vl-scroll" aria-busy={loading}>
+      <div className="vl-scroll" ref={listRef} aria-busy={loading}>
         {loading && (
           <span className="vl-busy">
             <LoaderCircle className="vl-spin" size={16} />
@@ -448,46 +680,98 @@ function Visits({ state, call, go, t }: Props) {
         {!loading && !list.length && (
           <Hint
             icon={Clock3}
-            title={q ? t('Ничего не найдено', 'No matches') : t('История пуста', 'History is empty')}
+            title={q || host ? t('Ничего не найдено', 'No matches') : t('История пуста', 'History is empty')}
           >
-            {q
+            {q || host
               ? t('Попробуйте другое название или адрес.', 'Try a different title or address.')
               : t('Здесь появятся посещённые страницы.', 'Pages you visit will appear here.')}
           </Hint>
         )}
         {!loading &&
-          list.map((v, i) => (
-            <div key={v.id}>
-              {(!i || label(list[i - 1].time) !== label(v.time)) && <h3>{label(v.time)}</h3>}
-              <SiteRow
-                title={v.title}
-                url={v.url}
-                go={go}
-                call={call}
-                second={
-                  <>
-                    {time.format(v.time)} <span className="vl-dot">·</span> {hostname(v.url)}
-                  </>
-                }
-              >
-                <div className="vl-rowtools">
-                  <Tool
-                    title={t('Удалить из истории', 'Remove from history')}
-                    icon={X}
-                    danger
-                    onClick={async () => {
-                      if (await call('forget', v.id)) setResults((old) => old.filter((r) => r.id !== v.id))
-                    }}
-                  />
-                </div>
-              </SiteRow>
-            </div>
-          ))}
+          [...groups].map(([day, visits]) => {
+            const ids = visits.map((v) => v.id),
+              n = ids.filter((id) => selected.has(id)).length
+            return (
+              <section key={day}>
+                <h3>
+                  <label className="vl-day">
+                    <input
+                      type="checkbox"
+                      disabled={locked}
+                      checked={n === ids.length}
+                      aria-label={t('Выбрать записи за ', 'Select visits for ') + day}
+                      ref={(el) => {
+                        if (el) el.indeterminate = n > 0 && n < ids.length
+                      }}
+                      onChange={(e) => {
+                        anchor.current = undefined
+                        check(ids, e.target.checked)
+                      }}
+                    />
+                    {label(day)}
+                  </label>
+                </h3>
+                {visits.map((v) => (
+                  <SiteRow
+                    title={v.title}
+                    key={v.id}
+                    url={v.url}
+                    go={go}
+                    call={call}
+                    leading={
+                      <label className="vl-visit-check">
+                        <input
+                          type="checkbox"
+                          disabled={locked}
+                          checked={selected.has(v.id)}
+                          aria-label={
+                            t('Выбрать ', 'Select ') + (v.title || v.url) + ' · ' + time.format(v.time)
+                          }
+                          onChange={(e) => {
+                            check(
+                              (e.nativeEvent as MouseEvent).shiftKey
+                                ? visitRange(list, anchor.current, v.id)
+                                : [v.id],
+                              e.target.checked,
+                            )
+                            anchor.current = v.id
+                          }}
+                        />
+                      </label>
+                    }
+                    second={
+                      <>
+                        {time.format(v.time)} <span className="vl-dot">·</span> {hostname(v.url)}
+                      </>
+                    }
+                  >
+                    <div className="vl-rowtools">
+                      {!host && (
+                        <Tool
+                          title={t('Ещё с этого сайта', 'More from this site')}
+                          disabled={locked}
+                          icon={ListFilter}
+                          onClick={() => filter(query, new URL(v.url).hostname)}
+                        />
+                      )}
+                      <Tool
+                        title={t('Удалить из истории', 'Remove from history')}
+                        icon={X}
+                        disabled={locked}
+                        danger
+                        onClick={() => review([v.id])}
+                      />
+                    </div>
+                  </SiteRow>
+                ))}
+              </section>
+            )
+          })}
         {!loading && list.length === 300 && (
           <div className="vl-caption">
             {t(
-              'Показаны последние 300 совпадений. Уточните поиск, чтобы найти другие страницы.',
-              'Showing the 300 latest matches. Refine your search to find older pages.',
+              'Показаны последние 300 совпадений. Выделение действует только на этот список.',
+              'Showing the latest 300 matches. Selection applies only to this list.',
             )}
           </div>
         )}
@@ -498,7 +782,7 @@ function Visits({ state, call, go, t }: Props) {
           {t('Очистить данные…', 'Clear data…')}
         </button>
       </div>
-    </>
+    </div>
   )
 }
 
@@ -515,6 +799,21 @@ function Transfer({ row, call, t }: Pick<Props, 'call' | 't'> & { row: Download 
   const action = (action: string) => () => {
     void call('download', { id: row.id, action })
   }
+  const target = downloadTarget(row)
+  const openLabel =
+    target === 'preview'
+      ? t('Открыть в Vela', 'Open in Vela')
+      : t('Открыть в приложении Windows', 'Open in Windows app')
+  const [opening, setOpening] = useState(false)
+  const openFile = async () => {
+    if (!target || opening) return
+    setOpening(true)
+    try {
+      await call('download', { id: row.id, action: 'open' })
+    } finally {
+      setOpening(false)
+    }
+  }
   const live = row.state === 'progressing' || row.state === 'paused'
   const paused = row.state === 'paused'
   const labels: Record<string, string> = {
@@ -528,7 +827,20 @@ function Transfer({ row, call, t }: Pick<Props, 'call' | 't'> & { row: Download 
     <div className="vl-row vl-transfer">
       <File size={19} strokeWidth={1.6} />
       <div className="vl-info" title={row.path || row.name}>
-        <span dir="auto">{row.name}</span>
+        {target ? (
+          <button
+            type="button"
+            className="vl-file-name"
+            dir="auto"
+            title={openLabel + ' — ' + row.name}
+            disabled={opening}
+            onClick={openFile}
+          >
+            {row.name}
+          </button>
+        ) : (
+          <span dir="auto">{row.name}</span>
+        )}
         <small>
           {labels[row.state]} <span className="vl-dot">·</span> {sizeLabel(row.received, t)}
           {live && row.total > 0 && ' / ' + sizeLabel(row.total, t)}
@@ -557,8 +869,13 @@ function Transfer({ row, call, t }: Pick<Props, 'call' | 't'> & { row: Download 
         </>
       ) : (
         <>
-          {row.state === 'completed' && (
-            <Tool icon={FileSearch} title={t('Открыть в Vela', 'Open in Vela')} onClick={action('preview')} />
+          {target && (
+            <Tool
+              icon={target === 'preview' ? FileSearch : ExternalLink}
+              title={openLabel}
+              disabled={opening}
+              onClick={openFile}
+            />
           )}
           {row.state === 'completed' && (
             <Tool
@@ -604,8 +921,8 @@ function Downloads({ state, t, call, go }: Props) {
             {query
               ? t('Проверьте название файла.', 'Check the file name.')
               : t(
-                  'Здесь можно приостановить загрузку и найти сохранённый файл.',
-                  'Pause downloads and locate saved files here.',
+                  'Нажмите на имя загруженного файла, чтобы открыть его. Значок папки покажет файл в Проводнике.',
+                  'Click a downloaded file’s name to open it. Use the folder icon to show it in File Explorer.',
                 )}
           </Hint>
         )}

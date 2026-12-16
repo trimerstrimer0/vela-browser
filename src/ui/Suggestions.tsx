@@ -13,7 +13,11 @@ function siteOrigin(url: string) {
   }
 }
 
-export function useSuggestions(state: State, t: Translate, navigate: (url: string) => void) {
+export function useSuggestions(
+  state: State,
+  t: Translate,
+  navigate: (url: string, newTab?: boolean) => void,
+) {
   const mode = state.privateMode ? 'off' : state.settings.suggestions
   const id = useId()
   const [text, setText] = useState('')
@@ -44,6 +48,13 @@ export function useSuggestions(state: State, t: Translate, navigate: (url: strin
     }
   }, [text, mode])
   useEffect(dismiss, [state.active, mode])
+  useEffect(
+    () =>
+      window.vela.listen((key) => {
+        if (key === 'historyChanged') dismiss()
+      }),
+    [],
+  )
   useEffect(() => {
     document.getElementById(id + '-' + selected)?.scrollIntoView({ block: 'nearest' })
   }, [selected, id])
@@ -58,7 +69,15 @@ export function useSuggestions(state: State, t: Translate, navigate: (url: strin
     navigate(row.url)
   }
   function onKeyDown(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.nativeEvent.isComposing || !open) return
+    if (e.nativeEvent.isComposing) return
+    if (e.key === 'Enter' && e.altKey) {
+      e.preventDefault()
+      const input = (open && items[selected]?.url) || e.currentTarget.value
+      dismiss()
+      navigate(input, true)
+      return
+    }
+    if (!open) return
     if (e.key === 'ArrowDown') select((selected + 1) % items.length)
     else if (e.key === 'ArrowUp') select(selected <= 0 ? items.length - 1 : selected - 1)
     else if (e.key === 'Escape') dismiss()

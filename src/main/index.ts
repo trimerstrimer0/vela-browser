@@ -7,6 +7,7 @@ import {
   nativeImage,
   protocol,
   session,
+  shell,
   type Input,
   type MenuItemConstructorOptions,
   type Session,
@@ -19,10 +20,11 @@ import { browserProfiles, suggestions } from './native'
 import { Store } from './store'
 import { Tabs } from './tabs'
 import { Protection } from './protection'
+import { ImportReview } from './import-review'
 import { Extras } from './extras'
 import { checkOfficial, checkUpdate } from './update'
 import { UpdateMonitor } from './update-monitor'
-import { isLocalInput, openLocalFile } from './local-files'
+import { isLocalInput, openLocalFile, openDownload } from './local-files'
 import { resolveInput } from './address'
 import { defaults, engines, type Profile, type State, type SavedWindow, type Settings } from '../shared'
 
@@ -157,6 +159,14 @@ class Space {
       this.store,
       () => this.changed(),
       () => this.downloadsChanged(),
+      (wc, phase, row) => {
+        const owner = wc && Tabs.ownerOf(wc)
+        const target =
+          [...this.members].find((w) => w.tabs === owner) ??
+          [...this.members].find((w) => w.win.isFocused()) ??
+          this.members.values().next().value
+        target?.send('downloadEvent', { phase, name: row.name })
+      },
     )
     this.extras = new Extras(this.dir, this.ses, priv)
     this.ready = this.extras.init()
@@ -240,6 +250,7 @@ async function create(profile: Profile, priv = false, saved?: SavedWindow, url?:
   return w
 }
 class Shell {
+  private readonly review = new ImportReview()
   readonly win: BrowserWindow
   readonly tabs: Tabs
   private timer?: NodeJS.Timeout
@@ -300,6 +311,7 @@ class Shell {
     })
     this.tabs = new Tabs(win, space.ses, {
       changed: () => {
+        if (!this.tabs.showingSettings('profiles')) this.review.cancel()
         this.refresh()
         space.schedule()
       },
@@ -307,6 +319,7 @@ class Shell {
         space.store.visit(u, t)
         space.changed()
       },
+      canReopen: () => !space.priv && space.library.closed.length > 0,
       closed: (tab) => {
         space.store.addClosed(tab)
         space.changed()
@@ -324,12 +337,14 @@ class Shell {
     win.on('enter-full-screen', () => this.refresh())
     win.on('leave-full-screen', () => this.refresh())
     ui.on('render-process-gone', () => {
+      this.review.cancel()
       this.ready = false
       this.tabs.layout(null)
       if (!win.isDestroyed() && this.crash++ < 2) void ui.loadURL(start)
       else dialog.showErrorBox('Vela', 'Не удалось восстановить интерфейс. Перезапустите Vela.')
     })
     win.on('close', () => {
+      this.review.cancel()
       if (!quitting && space.members.size === 1) space.persist()
       this.ready = false
       clearTimeout(this.timer)
@@ -391,6 +406,7 @@ class Shell {
     if (
       [
         'bookmark',
+        'bookmarkTabs',
         'reader',
         'capture',
         'focusAddress',
@@ -428,6 +444,7 @@ class Shell {
               N: 'private',
               T: 'reopen',
               B: 'bookmarks',
+              D: 'bookmarkTabs',
               S: 'capture',
               R: 'reader',
               L: 'split',
@@ -568,6 +585,13 @@ class Shell {
               item('Поиск по вкладкам', 'Search tabs', 'tabSearch', 'Ctrl+Shift+A'),
               item('Быстрые команды', 'Commands', 'palette', 'Ctrl+' + p.commandKey),
               item('Закладки', 'Bookmarks', 'bookmarks', 'Ctrl+Shift+B'),
+              item(
+                'Все вкладки в закладки…',
+                'Bookmark all tabs…',
+                'bookmarkTabs',
+                'Ctrl+Shift+D',
+                t.snapshot().tabs.some((tab) => /^https?:/.test(tab.url)),
+              ),
               item('История', 'History', 'history', 'Ctrl+H'),
               item('Загрузки', 'Downloads', 'downloads', 'Ctrl+J'),
               item('Заметки', 'Notes', 'notes'),
@@ -620,6 +644,8 @@ class Shell {
         'permission',
         'reopen',
         'forget',
+        'forgetMany',
+        'bookmarkTabs',
         'bookmark',
         'removeBookmark',
         'addFolder',
@@ -728,6 +754,12 @@ class Shell {
       case 'select':
         t.select(a)
         break
+      case 'duplicate':
+        t.duplicate(string(a, 128))
+        break
+      case 'settingsSearch':
+        t.openSettings(string(a, 32), 'search')
+        break
       case 'prev':
       case 'next':
       case 'tabIndex': {
@@ -779,11 +811,13 @@ class Shell {
         return openLocalFile(win, undefined, p.language === 'en')
       case 'search':
       case 'open':
+      case 'navigateFromSearch':
       case 'navigate': {
         const value = string(a)
         if (name !== 'search' && isLocalInput(value)) return openLocalFile(win, value, p.language === 'en')
         const internal = /^vela:\/\/settings(?:\/([a-z][a-z0-9-]{0,31}))?\/?$/i.exec(value.trim())
-        if (internal && name !== 'search') t.openSettings(internal[1]?.toLowerCase())
+        if (internal && name !== 'search') t.openSettings(internal[1]?.toLowerCase(), 'new')
+        else if (name === 'navigateFromSearch') t.navigateFromSearch(resolveInput(value, p))
         else if (name === 'navigate') t.navigate(resolveInput(value, p))
         else t.open(resolveInput(value, p, name === 'search'))
         break
@@ -798,7 +832,7 @@ class Shell {
       case 'reopen': {
         const tab = db.takeClosed(a)
         if (tab) {
-          if (!tab.url && tab.internal === 'settings') t.openSettings(tab.section)
+          if (!tab.url && tab.internal === 'settings') t.openSettings(tab.section, 'new')
           else t.open(tab.url)
           if (tab.pinned && !current().tabs.find((b) => b.id === current().active)?.pinned)
             t.pin(current().active)
@@ -832,10 +866,38 @@ class Shell {
         break
       case 'history':
         return db.history(string(a, 1024))
-      case 'forget':
-        db.forget(a)
+      case 'historyForHost':
+        return s.priv ? [] : db.historyForHost(string(a, 253))
+      case 'forgetMany':
+      case 'forget': {
+        const ids = name === 'forget' ? [a] : a
+        if (
+          s.priv ||
+          !Array.isArray(ids) ||
+          !ids.length ||
+          ids.length > 300 ||
+          !ids.every((id) => Number.isSafeInteger(id) && id > 0)
+        )
+          throw new Error(p.language === 'en' ? 'Select visits from history.' : 'Выберите записи в истории.')
+        const removed = db.forgetMany(ids)
         lib()
-        break
+        for (const member of s.members) member.send('historyChanged')
+        return name === 'forget' ? true : removed
+      }
+      case 'bookmarkTabs': {
+        const folder = string(a, 240).trim()
+        const tabs = current()
+          .tabs.filter((tab) => /^https?:\/\//.test(tab.url))
+          .map(({ url, title }) => ({ url, title }))
+        const count = db.bookmarkTabs(folder, tabs)
+        if (count > 0) lib()
+        return count
+      }
+      case 'openFolder': {
+        const folder = string(a, 240)
+        if (!folder) return 0
+        return t.openGroup(s.library.bookmarks.filter((b) => b.folder === folder))
+      }
       case 'bookmark':
         db.bookmark({ ...a, url: string(a.url), title: string(a.title, 1024) })
         lib()
@@ -852,68 +914,91 @@ class Shell {
         db.removeFolder(string(a, 240))
         lib()
         break
+      case 'googleAccount': {
+        const login =
+          !s.priv &&
+          !s.released &&
+          win.isFocused() &&
+          win.isVisible() &&
+          web &&
+          !web.isDestroyed() &&
+          URL.parse(web.getURL())?.origin === 'https://accounts.google.com'
+        if (!login && !settingsActive('profiles'))
+          throw new Error('Откройте страницу входа Google или раздел «Профили».')
+        // No URL, query parameter or authentication state from the web page leaves Vela.
+        await shell.openExternal('https://myaccount.google.com/')
+        break
+      }
       case 'browserProfiles': {
         if (!settingsActive('profiles')) return []
         const found = await browserProfiles()
         return settingsActive('profiles') ? found : []
       }
-      case 'importBrowser': {
+      case 'prepareImport': {
         if (!settingsActive('profiles')) throw new Error('Откройте раздел «Профили» для импорта.')
         if (s.importing || s.confirmingImport) throw new Error('Дождитесь завершения импорта.')
         const id = string(a.profile, 64),
-          bookmarks = a.bookmarks === true,
+          tab = current().active
+        const bookmarks = a.bookmarks === true,
           history = a.history === true
-        const en = p.language === 'en'
-        const cancelled = { error: en ? 'Import cancelled.' : 'Импорт отменён.' }
         s.confirmingImport = true
+        this.review.cancel()
         try {
           const source = (await browserProfiles()).find((item) => item.id === id)
           if (
             !source ||
+            !settingsActive('profiles') ||
+            current().active !== tab ||
             (!bookmarks && !history) ||
             (bookmarks && !source.bookmarks) ||
             (history && !source.history)
           )
             throw new Error(
-              en
+              p.language === 'en'
                 ? 'Update the profile list and select available data.'
                 : 'Обновите список профилей и выберите доступные данные.',
             )
-          if (!settingsActive('profiles')) return cancelled
-          const types = [
-            bookmarks && (en ? 'Bookmarks' : 'Закладки'),
-            history && (en ? 'Browsing history' : 'История посещений'),
-          ]
-            .filter(Boolean)
-            .join(', ')
-          const display = (name: string) => name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').slice(0, 80)
-          const { response } = await dialog.showMessageBox(win, {
-            type: 'question',
-            title: 'Vela',
-            buttons: en ? ['Cancel', 'Import'] : ['Отмена', 'Импортировать'],
-            defaultId: 0,
-            cancelId: 0,
-            noLink: true,
-            message: en ? 'Import data into Vela?' : 'Перенести данные в Vela?',
-            detail:
-              source.browser +
-              ' · ' +
-              display(source.name) +
-              ' → Vela · ' +
-              display(s.profile.name) +
-              '\n' +
-              types +
-              '\n\n' +
-              (en ? 'Passwords and cookies will not be imported.' : 'Пароли и cookies не переносятся.'),
-          })
-          if (response !== 1 || !settingsActive('profiles')) return cancelled
+          return this.review.prepare(source, bookmarks, history, s.profile.name, tab)
         } finally {
           s.confirmingImport = false
         }
-        const job = db.importBrowser(id, bookmarks, history)
+      }
+      case 'cancelImport':
+        this.review.cancel(string(a?.ticket, 64))
+        break
+      case 'importBrowser': {
+        if (!settingsActive('profiles')) throw new Error('Откройте раздел «Профили» для импорта.')
+        const pending = this.review.take(a?.ticket, current().active)
+        const en = p.language === 'en'
+        if (!pending) throw new Error(en ? 'Confirm the import again.' : 'Подтвердите импорт заново.')
+        if (s.importing || s.confirmingImport)
+          throw new Error(en ? 'An import is in progress.' : 'Дождитесь завершения импорта.')
+        const job = db.importBrowser(pending.profile, pending.bookmarks, pending.history)
         s.importing = job
         try {
-          return await job
+          const result = await job
+          if (!s.released && a.cookiePreference === true) {
+            try {
+              db.set({ blockCookies: pending.blockThirdParty ?? true })
+            } catch {
+              this.send(
+                'error',
+                en ? 'Could not save cookie preference.' : 'Не удалось сохранить настройку cookies.',
+              )
+            }
+          }
+          if (a.passwordManager === true && !s.released && !win.isDestroyed())
+            await shell
+              .openExternal('https://passwords.google.com/')
+              .catch(() =>
+                this.send(
+                  'error',
+                  en
+                    ? 'Could not open Google Password Manager.'
+                    : 'Не удалось открыть Google Менеджер паролей.',
+                ),
+              )
+          return result
         } finally {
           s.importing = undefined
           if (!s.released) lib()
@@ -949,6 +1034,8 @@ class Shell {
         lib()
         break
       case 'download':
+        if (a.action === 'open')
+          return openDownload(win, db.getDownload(string(a.id, 128)), p.language === 'en')
         if (a.action === 'preview') {
           const file = db.getDownload(string(a.id, 128))
           if (!file?.path || file.state !== 'completed') throw new Error('Файл недоступен.')
@@ -1006,6 +1093,7 @@ class Shell {
       case 'clear':
         if (!s.released && Array.isArray(a)) {
           await s.protection.clear(a)
+          if (a.includes('history')) for (const member of s.members) member.send('historyChanged')
         }
         break
       case 'set': {
@@ -1225,7 +1313,8 @@ else {
         try {
           return await shell.run(name, a)
         } catch (err) {
-          if (name === 'importBrowser' || name === 'browserProfiles') return { error: describe(err) }
+          if (name === 'importBrowser' || name === 'prepareImport' || name === 'browserProfiles')
+            return { error: describe(err) }
           shell.send('error', describe(err))
           return undefined
         }

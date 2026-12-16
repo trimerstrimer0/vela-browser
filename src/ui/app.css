@@ -938,6 +938,12 @@ dialog header > svg {
   width: 400px;
   padding: 20px 23px 22px;
 }
+.bookmark-editor p {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--icons);
+  margin: 12px 0 0;
+}
 .bookmark-editor label {
   font-size: 12px;
   margin-top: 13px;
