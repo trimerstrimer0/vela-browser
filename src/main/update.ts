@@ -1,7 +1,7 @@
 import { app, dialog, shell, type BrowserWindow } from 'electron'
 import type { UpdateStatus } from '../shared'
 import { createHash, randomUUID, verify } from 'node:crypto'
-import { open, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, stat, open, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
 const { publicKey } = require('./update-key.json') as { publicKey: string }
@@ -155,8 +155,55 @@ export async function checkOfficial(signal: AbortSignal): Promise<UpdateStatus> 
   return result.phase === 'current' ? { phase: 'current' } : { phase: result.phase, version: result.version }
 }
 
+export async function cacheOfficial(
+  directory: string,
+  signal: AbortSignal,
+  changed: (status: UpdateStatus) => void,
+): Promise<UpdateStatus> {
+  const result = await officialRelease(signal)
+  if (result.phase !== 'available') return result
+  const { release, version } = result
+  await mkdir(directory, { recursive: true })
+  signal.throwIfAborted()
+  const file = join(directory, 'Vela-Setup-' + version + '-x64.exe')
+  if (!(await validCached(file, release))) {
+    changed({ phase: 'downloading', version })
+    await saveVerified(undefined, release, file, signal, true)
+  }
+  signal.throwIfAborted()
+  return { phase: 'ready', version }
+}
+
+async function validCached(file: string, release: Release) {
+  try {
+    const info = await stat(file)
+    if (!info.isFile() || info.size !== release.size) return false
+    const hash = createHash('sha256')
+    const handle = await open(file, 'r')
+    try {
+      for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk)
+    } finally {
+      await handle.close()
+    }
+    return hash.digest('hex') === release.sha256
+  } catch {
+    return false
+  }
+}
+
+export async function showCachedUpdate(directory: string, version: string): Promise<string> {
+  const result = await officialRelease(AbortSignal.timeout(20_000))
+  if (result.phase !== 'available' || result.version !== version)
+    throw new Error('Проверьте обновления ещё раз.')
+  const file = join(directory, 'Vela-Setup-' + version + '-x64.exe')
+  if (!(await validCached(file, result.release)))
+    throw new Error('Файл обновления изменён или удалён. Повторите загрузку.')
+  shell.showItemInFolder(file)
+  return 'Обновление проверено. Запустите выделенный установщик.'
+}
+
 async function saveVerified(
-  win: BrowserWindow,
+  win: BrowserWindow | undefined,
   release: Release,
   path: string,
   signal: AbortSignal,
@@ -173,7 +220,7 @@ async function saveVerified(
         await file.writeFile(bytes)
         sha.update(bytes)
         count += bytes.byteLength
-        if (!win.isDestroyed()) win.setProgressBar(count / release.size)
+        if (win && !win.isDestroyed()) win.setProgressBar(count / release.size)
       }
       if (count !== release.size || sha.digest('hex') !== release.sha256) {
         throw new Error('Размер или контрольная сумма не совпадают. Установщик не сохранён.')
@@ -189,7 +236,7 @@ async function saveVerified(
     signal.throwIfAborted()
     await rename(tmp, path)
   } finally {
-    if (!win.isDestroyed()) win.setProgressBar(-1)
+    if (win && !win.isDestroyed()) win.setProgressBar(-1)
     await rm(tmp, { force: true }).catch(() => {})
   }
 }

@@ -125,6 +125,7 @@ export const defaults = {
   model: '',
   updateUrl: '',
   autoCheckUpdates: true,
+  autoDownloadUpdates: true,
 }
 export type Settings = typeof defaults
 export interface Profile {
@@ -132,7 +133,7 @@ export interface Profile {
   name: string
 }
 export type UpdateStatus = {
-  phase: 'idle' | 'checking' | 'current' | 'available' | 'unsigned' | 'error'
+  phase: 'idle' | 'checking' | 'current' | 'available' | 'unsigned' | 'error' | 'downloading' | 'ready'
   checkedAt?: number
   version?: string
 }

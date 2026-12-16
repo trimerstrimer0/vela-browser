@@ -1195,8 +1195,10 @@ export function Preferences({ state, section, go, call, t }: Props) {
               <Row title={privateText} />
             </Group>
           )
-        const checking = info.phase === 'checking'
+        const checking = info.phase === 'checking' || info.phase === 'downloading'
         const message = {
+          downloading: t('Обновление скачивается в фоне…', 'Downloading the update in the background…'),
+          ready: t('Vela ' + info.version + ' скачана и проверена.', 'Vela ' + info.version + ' is downloaded and verified.'),
           idle: t('Проверок в этом сеансе ещё не было.', 'No checks yet in this session.'),
           checking: t('Проверяем выпуски на GitHub…', 'Checking GitHub releases…'),
           current: t('Новых стабильных версий нет.', 'No newer stable version is available.'),
@@ -1249,7 +1251,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
                   {t('Проверить сейчас', 'Check now')}
                 </button>
               </Row>
-              {info.phase === 'available' && (
+              {(info.phase === 'available' || info.phase === 'ready') && (
                 <Row
                   title={t('Обновление Windows x64', 'Windows x64 update')}
                   hint={t(
@@ -1259,7 +1261,7 @@ export function Preferences({ state, section, go, call, t }: Props) {
                 >
                   <button className="vp-primary" disabled={busy} onClick={() => run('downloadOfficial')}>
                     <ArrowDownToLine size={15} />
-                    {t('Скачать ', 'Download ')}
+                    {info.phase === 'ready' ? t('Показать установщик ', 'Show installer ') : t('Скачать ', 'Download ')}
                     {info.version}
                   </button>
                 </Row>
@@ -1268,12 +1270,17 @@ export function Preferences({ state, section, go, call, t }: Props) {
                 'autoCheckUpdates',
                 t('Проверять автоматически', 'Check automatically'),
                 t(
-                  'При запуске и каждые 6 часов, пока открыто обычное окно профиля. Загрузка только с вашего согласия.',
-                  'At startup and every 6 hours while this profile has a regular window open. Downloads require approval.',
+                  'При запуске и каждые 6 часов, пока открыто обычное окно профиля.',
+                  'At startup and every 6 hours while this profile has a regular window open.',
                 ),
               )}
             </Group>
             {feedback && showResult(feedback)}
+            <Group>
+              {flag('autoDownloadUpdates',
+                t('Скачивать обновления автоматически', 'Download updates automatically'),
+                t('Проверенные обновления загружаются в фоне.', 'Verified updates download in the background.'))}
+            </Group>
             <details className="vp-update-source">
               <summary>{t('Свой сервер обновлений', 'Custom update server')}</summary>
               <Group>

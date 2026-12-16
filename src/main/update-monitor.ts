@@ -15,6 +15,12 @@ export class UpdateMonitor {
     private readonly changed: () => void,
   ) {}
 
+  progress(status: UpdateStatus) {
+    if (this.disposed || !this.pending || this.pending.abort.signal.aborted) return
+    this.status = status
+    this.changed()
+  }
+
   private schedule(ms: number) {
     clearTimeout(this.timer)
     if (this.enabled && !this.disposed) this.timer = setTimeout(() => void this.check(), ms).unref()
@@ -40,7 +46,7 @@ export class UpdateMonitor {
     if (this.pending) return this.pending.task
     clearTimeout(this.timer)
     const abort = new AbortController()
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(20_000)])
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(900_000)])
     const task = Promise.resolve().then(async () => {
       if (abort.signal.aborted) return
       let result: UpdateStatus

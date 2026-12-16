@@ -22,7 +22,7 @@ import { Tabs } from './tabs'
 import { Protection } from './protection'
 import { ImportReview } from './import-review'
 import { Extras } from './extras'
-import { checkOfficial, checkUpdate } from './update'
+import { cacheOfficial, showCachedUpdate, checkOfficial, checkUpdate } from './update'
 import { UpdateMonitor } from './update-monitor'
 import { isLocalInput, openLocalFile, openDownload } from './local-files'
 import { resolveInput } from './address'
@@ -134,7 +134,10 @@ class Space {
     this.dir = join(root, profile.id)
     this.store = new Store(this.dir, priv)
     if (!priv)
-      this.updates = new UpdateMonitor(checkOfficial, () => {
+      this.updates = new UpdateMonitor(async (signal) => {
+        if (!this.store.settings().autoDownloadUpdates) return checkOfficial(signal)
+        return cacheOfficial(join(this.dir, 'updates'), signal, (status) => this.updates?.progress(status))
+      }, () => {
         for (const w of this.members) w.refresh()
       })
     if (priv) {
@@ -148,6 +151,7 @@ class Space {
           wallpaper: 'dusk',
           updateUrl: '',
           autoCheckUpdates: false,
+          autoDownloadUpdates: false,
           endpoint: '',
           model: '',
         })
@@ -1115,6 +1119,10 @@ class Shell {
           Object.assign(patch, { [k]: v })
         }
         db.set(patch)
+        if ('autoDownloadUpdates' in patch) {
+          s.updates?.automatic(false)
+          s.updates?.automatic(app.isPackaged && db.settings().autoCheckUpdates)
+        }
         if ('autoCheckUpdates' in patch)
           s.updates?.automatic(app.isPackaged && db.settings().autoCheckUpdates)
         if ('restore' in patch || 'clearOnExit' in patch) s.persist()
@@ -1237,6 +1245,8 @@ class Shell {
         return s.updates?.check()
       case 'downloadOfficial': {
         const status = s.updates?.status
+        if (status?.phase === 'ready' && status.version)
+          return showCachedUpdate(join(s.dir, 'updates'), status.version)
         if (status?.phase !== 'available' || !status.version) throw new Error('Проверьте наличие обновлений.')
         return checkUpdate(win, '', status.version)
       }
