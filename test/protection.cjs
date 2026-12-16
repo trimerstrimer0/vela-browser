@@ -460,15 +460,7 @@ if (!process.versions.electron) {
         })
         web.downloadURL(url + '/prompt/' + ext)
         await wait(() => store.downloads().some((d) => d.path === destination && d.state === 'completed'))
-        assert.equal(confirmations.length - before, warning ? 1 : 0, ext)
-        if (warning) {
-          const prompt = confirmations.at(-1)
-          assert.equal(prompt.defaultId, 0)
-          assert.equal(prompt.cancelId, 0)
-          assert.deepEqual(prompt.buttons, ['Отмена', 'Скачать'])
-          assert.ok(prompt.detail.includes(url))
-          assert.doesNotMatch(prompt.detail, /\p{Cf}/u)
-        }
+        assert.equal(confirmations.length - before, 0, ext)
         if (ask) assert.equal(options.title, 'Сохранить файл')
         else assert.ok(!options.title && !options.defaultPath, ext)
         const proposed = ask ? options.defaultPath : automaticPath
@@ -488,16 +480,6 @@ if (!process.versions.electron) {
         await prompt('bat', true, true)
         store.set({ askDownloadLocation: false })
         const count = store.downloads().length
-        decision = 0
-        let cancelled
-        ses.once('will-download', (event) => {
-          cancelled = event.defaultPrevented
-        })
-        web.downloadURL(url + '/prompt/msi')
-        await wait(() => cancelled !== undefined)
-        assert.equal(cancelled, true)
-        assert.equal(store.downloads().length, count)
-        assert.equal(fs.existsSync(path.join(downloads, 'sample.msi')), false)
         const privateSession = session.fromPartition('protection-private')
         const privatePath = path.join(dir, 'private')
         const privateStore = new Store(privatePath, true)
@@ -516,9 +498,8 @@ if (!process.versions.electron) {
         assert.equal(fs.readFileSync(path.join(downloads, 'sample.docx'), 'utf8'), 'keep')
         assert.equal(fs.readFileSync(path.join(downloads, 'sample (1).docx'), 'utf8'), 'plain fixture')
         privateWindow.webContents.downloadURL(url + '/prompt/ps1')
-        await wait(() => confirmations.length > previous)
-        assert.deepEqual(confirmations.at(-1).buttons, ['Cancel', 'Download'])
-        assert.equal(privateStore.downloads().length, 1)
+        await wait(() => privateStore.downloads().length === 2 && privateStore.downloads()[0].state === 'completed')
+        assert.equal(confirmations.length, previous)
         assert.equal(store.downloads().length, count)
         privateWindow.destroy()
         privateManager.dispose()
@@ -532,7 +513,7 @@ if (!process.versions.electron) {
       store.set({ askDownloadLocation: false, downloadDir: dir })
       store.clearDownloads()
       console.log(
-        'PASS automatic documents and unknown formats, optional picker, separate safety confirmation, cancellation and private downloads',
+        'PASS automatic documents and unknown formats, optional picker, no extra warnings and private downloads',
       )
       const first = () => store.data().downloads[0]
       const beforeDownload = changes

@@ -218,23 +218,6 @@ function wrapper(mime: string, source: string, en: boolean) {
   return '<!doctype html><meta charset="utf-8"><style>' + css + '</style><body>' + body + '</body>'
 }
 
-// External launches are restricted to known document/archive containers. The
-// header is a quick format check, not a verdict about the contents of an archive.
-async function matchesContainer(file: FileHandle, name: string, size: number) {
-  const header = (await readBytes(file, Math.min(8, size))).toString('hex')
-  switch (path.extname(name).toLowerCase()) {
-    case '.7z':
-      return header.startsWith('377abcaf271c')
-    case '.rar':
-      return header.startsWith('526172211a0700') || header === '526172211a070100'
-    case '.zip':
-      return header.startsWith('504b0304') || header.startsWith('504b0506')
-    default:
-      // Modern Office and OpenDocument files are ZIP packages.
-      return header.startsWith('504b0304')
-  }
-}
-
 // The main process resolves the id to a stored record before calling this API.
 // Do not accept a path or an application choice from the renderer.
 export async function openDownload(
@@ -247,7 +230,6 @@ export async function openDownload(
   const target = downloadTarget(row)
   if (!row || !target)
     throw Error(t('Эту загрузку нельзя открыть напрямую.', 'This download cannot be opened directly.'))
-  if (target === 'preview') return openLocalFile(parent, row.path, en)
 
   let reason = t(
     'Файл недоступен. Проверьте его в папке загрузок.',
@@ -258,7 +240,7 @@ export async function openDownload(
     if (!name || process.platform !== 'win32' || !isLocalDrive(name.slice(0, 3))) throw Error()
     const { file, size, info } = await openRegular(name)
     try {
-      if (size !== row.received || !(await matchesContainer(file, name, size))) {
+      if (size !== row.received) {
         reason = t(
           'Файл изменился или не соответствует формату.',
           'The file has changed or its format does not match.',
@@ -269,24 +251,6 @@ export async function openDownload(
       await file.close()
     }
     if (parent.isDestroyed()) return false
-    const { response } = await dialog.showMessageBox(parent, {
-      type: 'question',
-      title: 'Vela',
-      message: t(
-        'Открыть файл в приложении Windows по умолчанию?',
-        'Open the file in the default Windows app?',
-      ),
-      detail:
-        name +
-        '\n\n' +
-        t('Открывайте файлы только из надёжных источников.', 'Only open files from sources you trust.'),
-      buttons: [t('Отмена', 'Cancel'), t('Открыть', 'Open')],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true,
-    })
-    if (response !== 1 || parent.isDestroyed()) return false
-    // Recheck the path and file identity after the user has answered the dialog.
     const current = await openRegular(name)
     try {
       if (

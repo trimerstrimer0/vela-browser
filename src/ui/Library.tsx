@@ -800,10 +800,7 @@ function Transfer({ row, call, t }: Pick<Props, 'call' | 't'> & { row: Download 
     void call('download', { id: row.id, action })
   }
   const target = downloadTarget(row)
-  const openLabel =
-    target === 'preview'
-      ? t('Открыть в Vela', 'Open in Vela')
-      : t('Открыть в приложении Windows', 'Open in Windows app')
+  const openLabel = t('Открыть файл', 'Open file')
   const [opening, setOpening] = useState(false)
   const openFile = async () => {
     if (!target || opening) return

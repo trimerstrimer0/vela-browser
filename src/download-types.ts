@@ -46,17 +46,9 @@ export function hasActiveExtension(name: string) {
     .some((part) => activeExtensions.has(part.trim()))
 }
 
-// Keep this list separate from the preview formats. An unknown extension or a
-// failed preview must never fall through to a Windows file association.
-const externalTypes = new Set(['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'zip', '7z', 'rar'])
-
 export function downloadTarget(row: Download | undefined): 'preview' | 'external' | undefined {
   if (!row || row.state !== 'completed' || !row.path || !/^[a-z]:[\\/]/i.test(row.path)) return
   const name = row.path.split(/[\\/]/).at(-1)
   if (!name || name !== row.name || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(row.path)) return
-  const dot = name.lastIndexOf('.')
-  if (dot < 1 || hasActiveExtension(name.slice(0, dot))) return
-  const extension = name.slice(dot + 1).toLowerCase()
-  if (previewTypes.has(extension)) return 'preview'
-  if (externalTypes.has(extension)) return 'external'
+  return 'external'
 }

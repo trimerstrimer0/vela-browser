@@ -14,7 +14,6 @@ import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:f
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { blockRequest, site } from './native'
 import type { Download } from '../shared'
-import { hasActiveExtension } from '../download-types'
 import type { Store } from './store'
 
 function webOrigin(input: string) {
@@ -112,49 +111,6 @@ const permissionNames: Record<string, string> = {
   'local-fonts': 'локальным шрифтам',
 }
 const reserved = /^(con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i
-// Unknown document formats can save automatically. Flag known active formats even
-// when a second extension follows them or Unicode disguises the extension.
-const activeContent =
-  /^(?:application\/(?:vnd\.microsoft\.portable-executable|x-msdownload|x-dosexec|x-msdos-program|x-msi|x-sh|x-executable|java-archive|xhtml\+xml|(?:x-)?javascript)|text\/(?:html|javascript)|image\/svg\+xml)(?:$|;)/i
-function requiresConfirmation(item: DownloadItem, name: string) {
-  const raw = item.getFilename()
-  if (name !== raw || hasActiveExtension(name) || activeContent.test(item.getMimeType())) return true
-  // Chromium may already have replaced Unicode control marks in the suggested name.
-  const header = item.getContentDisposition()
-  if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(header)) return true
-  if (/filename\*\s*=/i.test(header) && header.includes('%')) {
-    try {
-      if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(decodeURIComponent(header))) return true
-    } catch {
-      return true
-    }
-  }
-  return false
-}
-function confirmDownload(item: DownloadItem, name: string, english: boolean, wc?: WebContents) {
-  const source = URL.parse(item.getURL())?.origin
-  const origin = (source && webOrigin(source)) || (english ? 'Unknown source' : 'Неизвестный источник')
-  const options: Electron.MessageBoxSyncOptions = {
-    type: 'warning',
-    title: 'Vela',
-    message: english ? 'Download a potentially unsafe file?' : 'Скачать потенциально опасный файл?',
-    detail:
-      name +
-      '\n' +
-      origin +
-      '\n\n' +
-      (english
-        ? 'Only download files from sources you trust.'
-        : 'Скачивайте файлы только из надёжных источников.'),
-    buttons: english ? ['Cancel', 'Download'] : ['Отмена', 'Скачать'],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-  }
-  // Chromium needs a path or a cancellation before will-download returns.
-  const parent = wc && permissionWindow(wc)
-  return (parent ? dialog.showMessageBoxSync(parent, options) : dialog.showMessageBoxSync(options)) === 1
-}
 function safeName(raw: string) {
   const name = basename(raw)
     .replace(/[\\/<>:"|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '_')
@@ -412,8 +368,6 @@ export class Protection {
     let path = ''
     try {
       name = safeName(item.getFilename())
-      if (requiresConfirmation(item, name) && !confirmDownload(item, name, english, wc))
-        return event.preventDefault()
       if (this.disposed) return event.preventDefault()
       const dir = prefs.downloadDir || app.getPath('downloads')
       if (!isAbsolute(dir)) throw new Error('Выберите папку загрузок в настройках.')

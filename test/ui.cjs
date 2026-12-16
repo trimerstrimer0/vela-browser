@@ -209,8 +209,8 @@ const { defaults } = shared.exports
       }),
     )
     await ready()
-    assert.equal(await count('.vl-file-name'), 1)
-    await click('.vl-file-name')
+    assert.equal(await count('.vl-file-name'), 2)
+    await page.locator('.vl-file-name').first().click()
     assert.deepEqual(await page.evaluate(() => calls.find(([n]) => n === 'download')[1]), {
       id: '0',
       action: 'open',

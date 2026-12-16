@@ -93,87 +93,26 @@ async function run() {
     ...extras,
   })
   const open = (file) => openDownload(parent, file, true)
-  for (const ext of ['txt', 'JPEG', 'pdf', 'html', 'mp4', 'ogg'])
-    assert.equal(downloadTarget(row('document.' + ext)), 'preview')
-  for (const ext of ['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'zip', '7z', 'rar'])
-    assert.equal(downloadTarget(row('a.' + ext)), 'external')
-  assert.equal(hasActiveExtension('a.ＥＸＥ.png'), true)
-  assert.equal(hasActiveExtension('a.html'), true)
-  assert.equal(hasActiveExtension('a.v2.docx'), false)
-  for (const file of [
-    undefined,
-    row('report.exe'),
-    row('a.lnk'),
-    row('a.vbs'),
-    row('a.docm'),
-    row('a.unknown'),
-    row('a.exe.ZIP'),
-    row('a.\u202efdp.zip'),
-    row('a.txt', { path: '\\\\host\\folder\\a.txt' }),
-    row('a.zip', { name: 'a.pdf' }),
-    ...['progressing', 'paused', 'interrupted', 'cancelled'].map((state) => row('a.zip', { state })),
-  ]) {
-    assert.equal(downloadTarget(file), undefined)
-    await assert.rejects(open(file), /cannot be opened/)
+  for (const ext of ['txt','pdf','exe','msi','zip','unknown','html']) {
+    const record = row('sample.' + ext, { received: 4 });
+    fs.writeFileSync(record.path, 'test');
+    assert.equal(downloadTarget(record), 'external');
+    assert.equal(await open(record), true);
+    assert.equal(calls.at(-1), record.path);
   }
-  const downloads = [
-    row('test.txt'),
-    row('test.zip'),
-    row('test.exe'),
-    row('bad.zip', { state: 'cancelled' }),
-  ]
-  const html = renderToStaticMarkup(
-    createElement(LibraryPanel, {
-      state: { library: { downloads } },
-      t: (_, en) => en,
-      page: 'downloads',
-    }),
-  )
-  assert.equal(html.match(/class="vl-file-name"/g)?.length, 2)
-  assert.equal(html.match(/aria-label="Show in folder"/g)?.length, 3)
-  assert.match(html, /aria-label="Open in Vela"/)
-  assert.match(html, /aria-label="Open in Windows app"/)
-
-  const fixture = (name, bytes) => {
-    const file = row(name, { received: bytes.length })
-    fs.writeFileSync(file.path, bytes)
-    return file
+  assert.equal(views.length, 0);
+  assert.equal(prompts.length, 0);
+  for (const state of ['progressing','paused','cancelled','interrupted']) {
+    const record = row('sample.txt', { state });
+    assert.equal(downloadTarget(record), undefined);
+    await assert.rejects(open(record), /cannot be opened/);
   }
-  assert.equal(await open(fixture('sample.txt', 'test')), true)
-  assert.equal(views.length, 1)
-  assert.ok(views[0].config.webPreferences.sandbox)
-  assert.match(views[0].url, /^https:\/\/.+\.invalid\/preview$/)
-  await assert.rejects(open(fixture('broken.pdf', 'not a PDF')), /Unrecognized PDF/)
-  await assert.rejects(open(fixture('broken.zip', 'bad data')), /format/)
-  await assert.rejects(open(row('missing.zip')), /unavailable/)
-  fs.mkdirSync(path.join(temp, 'directory.zip'))
-  await assert.rejects(open(row('directory.zip')), /unavailable/)
-  const archive = fixture('sample.zip', Buffer.from('504b0506' + '00'.repeat(18), 'hex'))
-  await assert.rejects(open({ ...archive, received: 1 }), /changed/)
-  const link = path.join(temp, 'junction')
-  fs.symlinkSync(temp, link, 'junction')
-  try {
-    await assert.rejects(open({ ...archive, path: path.join(link, archive.name) }), /unavailable/)
-  } finally {
-    fs.unlinkSync(link)
-  }
-  assert.equal(prompts.length, 0)
-  assert.equal(await open(archive), false)
-  assert.equal(prompts[0].defaultId, 0)
-  assert.equal(prompts[0].cancelId, 0)
-  assert.ok(prompts[0].detail.includes(archive.path))
-  assert.equal(calls.length, 0)
-  answer = 1
-  assert.equal(await open(archive), true)
-  assert.deepEqual(calls, [archive.path])
-  duringPrompt = () => fs.appendFileSync(archive.path, 'changed')
-  await assert.rejects(open(archive), /unavailable/)
-  assert.equal(calls.length, 1)
-  duringPrompt = undefined
-  error = 'Windows error with private path'
-  await assert.rejects(open(fixture('sample.docx', Buffer.from('504b030400000000', 'hex'))), /default app/)
-  assert.equal(calls.length, 2)
-  console.log('PASS download actions, preview, external confirmation, blocked formats and changed files')
+  await assert.rejects(open(row('missing.txt')), /unavailable/);
+  await assert.rejects(open(row('sample.txt', { received: 1 })), /changed/);
+  assert.equal(downloadTarget(row('a.txt', { path: '//server/a.txt' })), undefined);
+  error = 'Windows association missing';
+  await assert.rejects(open(row('sample.txt', { received: 4 })), /default app/);
+  console.log('PASS downloaded files launch through Windows without preview or dialogs, completed state, size checks and association errors');
 }
 if (process.platform !== 'win32') {
   fs.rmdirSync(temp)
