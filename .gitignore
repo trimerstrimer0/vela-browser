@@ -12,3 +12,4 @@ release/
 artwork/*.png
 
 native/target/
+/AGENTS.md
